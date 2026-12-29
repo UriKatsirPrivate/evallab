@@ -42,8 +42,16 @@ _RECORDER_KEY = pytest.StashKey[list[str]]()
 
 
 def _safe_slug(name: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
     return slug or "report"
+
+
+def _safe_child_path(base_dir: Path, filename: str) -> Path:
+    root = base_dir.resolve()
+    target = (root / filename).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Refusing to write outside report directory: {filename}")
+    return target
 
 
 def _coerce_records(source: list[EvalRecord] | Path | str) -> list[EvalRecord]:
@@ -149,10 +157,10 @@ class EvalLabGateHelper:
             return
         self.report_dir.mkdir(parents=True, exist_ok=True)
         slug = _safe_slug(label)
-        (self.report_dir / f"{slug}_gate.html").write_text(
+        _safe_child_path(self.report_dir, f"{slug}_gate.html").write_text(
             render_gate_html(report), encoding="utf-8"
         )
-        (self.report_dir / f"{slug}_gate.json").write_text(
+        _safe_child_path(self.report_dir, f"{slug}_gate.json").write_text(
             report.model_dump_json(indent=2) + "\n", encoding="utf-8"
         )
 
@@ -218,10 +226,10 @@ class EvalLabCalibrateHelper:
             return
         self.report_dir.mkdir(parents=True, exist_ok=True)
         slug = _safe_slug(label)
-        (self.report_dir / f"{slug}_calibration.html").write_text(
+        _safe_child_path(self.report_dir, f"{slug}_calibration.html").write_text(
             render_calibration_html(report), encoding="utf-8"
         )
-        (self.report_dir / f"{slug}_calibration.json").write_text(
+        _safe_child_path(self.report_dir, f"{slug}_calibration.json").write_text(
             report.model_dump_json(indent=2) + "\n", encoding="utf-8"
         )
 

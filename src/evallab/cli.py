@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
+import re
 
 import typer
 
 from evallab.calibration import calibrate as run_calibrate
 from evallab.gating import gate as run_gate
-from evallab.io import load_jsonl, load_yaml_config, write_jsonl
+from evallab.io import DEFAULT_MAX_YAML_BYTES, load_jsonl, load_yaml_config, write_jsonl
 from evallab.judges import GeminiJudge, MockJudge
 from evallab.labeling import build_blinded_queue, load_labeled_keys, run_blinded_labeling
 from evallab.probes import run_position_bias_probes, score_calibration_samples
@@ -42,18 +43,44 @@ app = typer.Typer(
 )
 
 
+_SECRET_RE = re.compile(
+    r"(?:(key|api_key|token)=[^\s&'\"<>]+|AIza[0-9A-Za-z_-]{20,}|pypi-[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._~+/=-]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Scrub potential credentials from error messages before printing to stderr."""
+    return _SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]" if m.group(1) else "[REDACTED]", text)
+
+
+def _safe_model_output_path(base_dir: Path, model: str) -> Path:
+    """Derive a safe JSONL filename inside base_dir without allowing path traversal."""
+    root = base_dir.resolve()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model).strip("._-") or "model"
+    target = (root / f"{slug}.jsonl").resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Unsafe model identifier for output path: {model!r}")
+    return target
+
+
 def _write_text(path: Path, content: str) -> None:
     resolved = path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(content, encoding="utf-8")
 
 
-def _load_prompt_file(path: Path | None) -> str:
+def _load_prompt_file(path: Path | None, *, max_bytes: int = DEFAULT_MAX_YAML_BYTES) -> str:
     if path is None:
         return DEFAULT_TRIAGE_SYSTEM_INSTRUCTION
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"System prompt file not found: {resolved}")
+    size = resolved.stat().st_size
+    if size > max_bytes:
+        raise ValueError(
+            f"System prompt file '{resolved.name}' ({size} bytes) exceeds limit ({max_bytes} bytes)."
+        )
     return resolved.read_text(encoding="utf-8").strip()
 
 
@@ -188,9 +215,7 @@ def run(
 
         ab_mode = candidate_model is not None or candidate_system_prompt is not None
         if not ab_mode:
-            target_out = out or (
-                (out_dir / f"{model}.jsonl") if out_dir is not None else Path(f"runs/{model}.jsonl")
-            )
+            target_out = out or _safe_model_output_path(out_dir or Path("runs"), model)
             records = run_suite(
                 cases,
                 _make_executor(model, base_sys),
@@ -227,7 +252,7 @@ def run(
         gate_cfg = load_yaml_config(gate_config, GateConfig) if gate_config else GateConfig()
         report = run_gate(base_records, cand_records, gate_cfg)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     md = render_gate_markdown(report)
@@ -281,7 +306,7 @@ def label(
             limit=limit,
         )
     except (FileNotFoundError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     if not queue:
@@ -355,7 +380,7 @@ def probe_bias(
         )
         written = write_jsonl(out, summary.samples)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     typer.echo(
@@ -439,7 +464,7 @@ def score_judge(
         cal_cfg = load_yaml_config(config, CalibrationConfig) if config else CalibrationConfig()
         report = run_calibrate(scored, pairwise_flips=flip_samples, config=cal_cfg)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     md = render_calibration_markdown(report)
@@ -471,7 +496,7 @@ def gate(
         gate_cfg = load_yaml_config(config, GateConfig) if config else GateConfig()
         report = run_gate(base_records, cand_records, gate_cfg)
     except (FileNotFoundError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     md = render_gate_markdown(report)
@@ -507,7 +532,7 @@ def calibrate(
         cal_cfg = load_yaml_config(config, CalibrationConfig) if config else CalibrationConfig()
         report = run_calibrate(samples, pairwise_flips=flip_samples, config=cal_cfg)
     except (FileNotFoundError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     md = render_calibration_markdown(report)

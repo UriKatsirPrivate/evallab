@@ -12,6 +12,14 @@ def _e(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _md(value: object) -> str:
+    """Escape untrusted values for safe interpolation into Markdown tables/bullets."""
+    s = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    for ch, repl in (("\\", "\\\\"), ("|", "\\|"), ("`", "\\`"), ("<", "&lt;"), (">", "&gt;"), ("[", "\\["), ("]", "\\]")):
+        s = s.replace(ch, repl)
+    return s
+
+
 def _fmt_latency_pair(base_ms: float | None, cand_ms: float | None) -> str:
     if base_ms is None and cand_ms is None:
         return "—"
@@ -75,9 +83,9 @@ def render_gate_markdown(report: GateReport) -> str:
             ]
         )
         for sb in report.schema_breakages:
-            viols = ", ".join(sb.new_schema_violations) if sb.new_schema_violations else "—"
+            viols = ", ".join(_md(v) for v in sb.new_schema_violations) if sb.new_schema_violations else "—"
             lines.append(
-                f"| `{sb.case_id}` | `{sb.group_id}` | {sb.baseline_valid_json_rate:.0%} | "
+                f"| `{_md(sb.case_id)}` | `{_md(sb.group_id)}` | {sb.baseline_valid_json_rate:.0%} | "
                 f"{sb.candidate_valid_json_rate:.0%} | {viols} |"
             )
     if report.tool_call_breakages:
@@ -91,12 +99,12 @@ def render_gate_markdown(report: GateReport) -> str:
             ]
         )
         for tb in report.tool_call_breakages:
-            dropped = ", ".join(tb.dropped_tools) if tb.dropped_tools else "—"
-            missing = ", ".join(tb.missing_required_tools) if tb.missing_required_tools else "—"
-            forbid = ", ".join(tb.forbidden_tools_called) if tb.forbidden_tools_called else "—"
-            failed = ", ".join(tb.failed_tools) if tb.failed_tools else "—"
+            dropped = ", ".join(_md(t) for t in tb.dropped_tools) if tb.dropped_tools else "—"
+            missing = ", ".join(_md(t) for t in tb.missing_required_tools) if tb.missing_required_tools else "—"
+            forbid = ", ".join(_md(t) for t in tb.forbidden_tools_called) if tb.forbidden_tools_called else "—"
+            failed = ", ".join(_md(t) for t in tb.failed_tools) if tb.failed_tools else "—"
             lines.append(
-                f"| `{tb.case_id}` | `{tb.group_id}` | {dropped} | {missing} | {forbid} | {failed} |"
+                f"| `{_md(tb.case_id)}` | `{_md(tb.group_id)}` | {dropped} | {missing} | {forbid} | {failed} |"
             )
     lines.extend(
         [
@@ -108,10 +116,10 @@ def render_gate_markdown(report: GateReport) -> str:
         ]
     )
     for c in report.cases:
-        viols = ", ".join(c.candidate_violations) if c.candidate_violations else "—"
+        viols = ", ".join(_md(v) for v in c.candidate_violations) if c.candidate_violations else "—"
         lat = _fmt_latency_pair(c.baseline_mean_latency_ms, c.candidate_mean_latency_ms)
         lines.append(
-            f"| `{c.case_id}` | `{c.group_id}` | {c.baseline_pass_rate:.0%} | "
+            f"| `{_md(c.case_id)}` | `{_md(c.group_id)}` | {c.baseline_pass_rate:.0%} | "
             f"{c.candidate_pass_rate:.0%} | {lat} | {c.direction} | {viols} |"
         )
     return "\n".join(lines) + "\n"
@@ -217,7 +225,7 @@ def render_calibration_markdown(report: CalibrationReport) -> str:
     lines = [
         f"# evallab Judge Calibration — {status}",
         "",
-        f"- **Judge:** `{report.judge_model}` ({report.sample_count} human-labeled samples)",
+        f"- **Judge:** `{_md(report.judge_model)}` ({report.sample_count} human-labeled samples)",
         f"- **Cohen's κ / Agreement:** {report.cohens_kappa:.3f} / {report.agreement_rate:.1%}",
         f"- **Confusion Matrix:** TP={report.tp}, FP={report.fp}, TN={report.tn}, FN={report.fn} "
         f"(FPR={report.fpr:.1%}, FNR={report.fnr:.1%})",

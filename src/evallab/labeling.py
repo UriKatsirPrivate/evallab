@@ -4,10 +4,24 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI/OSC escape sequences and C0/C1 control chars (preserving \\n and \\t)."""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    return _CONTROL_RE.sub("", cleaned)
 
 from evallab.invariants import evaluate_record
 from evallab.io import load_jsonl
@@ -84,23 +98,25 @@ def _pretty_output(text: str) -> str:
 
 
 def _format_card(item: BlindedItem, index: int, total: int, *, show_invariants: bool) -> str:
+    safe_case = _sanitize_terminal_text(item.case_id)
+    safe_persona = _sanitize_terminal_text(item.persona)
     lines = [
         "=" * 72,
-        f"[{index}/{total}] case={item.case_id}  persona={item.persona}  (model & judge hidden)",
+        f"[{index}/{total}] case={safe_case}  persona={safe_persona}  (model & judge hidden)",
         "-" * 72,
     ]
     if item.prompt:
-        lines.append(f"PROMPT:\n{item.prompt}\n")
+        lines.append(f"PROMPT:\n{_sanitize_terminal_text(item.prompt)}\n")
     if item.rubric:
-        lines.append(f"RUBRIC:\n{item.rubric}\n")
+        lines.append(f"RUBRIC:\n{_sanitize_terminal_text(item.rubric)}\n")
     if show_invariants:
         inv_status = (
             "PASS (no invariant/receipt violations)"
             if not item.invariant_violations
-            else "VIOLATIONS: " + ", ".join(item.invariant_violations)
+            else "VIOLATIONS: " + ", ".join(_sanitize_terminal_text(v) for v in item.invariant_violations)
         )
         lines.append(f"DETERMINISTIC CHECKS: {inv_status}\n")
-    lines.append(f"OUTPUT:\n{_pretty_output(item.output_text)}")
+    lines.append(f"OUTPUT:\n{_sanitize_terminal_text(_pretty_output(item.output_text))}")
     lines.append("-" * 72)
     return "\n".join(lines)
 

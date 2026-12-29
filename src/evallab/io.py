@@ -1,22 +1,48 @@
-"""Safe JSONL and YAML loaders for evallab."""
+"""Safe, size-bounded JSONL and non-aliasing YAML loaders for evallab."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import yaml
 from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
 
+DEFAULT_MAX_JSONL_BYTES = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_MAX_YAML_BYTES = 1 * 1024 * 1024  # 1 MiB
 
-def load_jsonl(path: Path, model_cls: type[T]) -> list[T]:
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that rejects YAML aliases to prevent billion-laughs amplification."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError("YAML anchors/aliases are disallowed for security.")
+        return super().compose_node(parent, index)
+
+
+def _check_file_size(resolved: Path, max_bytes: int, label: str) -> None:
+    size = resolved.stat().st_size
+    if size > max_bytes:
+        raise ValueError(
+            f"{label} '{resolved.name}' ({size} bytes) exceeds size limit ({max_bytes} bytes)."
+        )
+
+
+def load_jsonl(
+    path: Path,
+    model_cls: type[T],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSONL_BYTES,
+) -> list[T]:
     """Load and validate newline-delimited JSON records into Pydantic models."""
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Input file not found: {resolved}")
+    _check_file_size(resolved, max_bytes, "JSONL file")
 
     items: list[T] = []
     with resolved.open("r", encoding="utf-8") as fh:
@@ -42,13 +68,19 @@ def write_jsonl(path: Path, items: list[BaseModel]) -> Path:
     return resolved
 
 
-def load_yaml_config(path: Path, model_cls: type[T]) -> T:
-    """Safely load a YAML config file using yaml.safe_load."""
+def load_yaml_config(
+    path: Path,
+    model_cls: type[T],
+    *,
+    max_bytes: int = DEFAULT_MAX_YAML_BYTES,
+) -> T:
+    """Safely load a size-bounded YAML config without alias expansion."""
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Config file not found: {resolved}")
+    _check_file_size(resolved, max_bytes, "YAML config")
     with resolved.open("r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh) or {}
+        data = yaml.load(fh, Loader=_NoAliasSafeLoader) or {}
     if not isinstance(data, dict):
         raise ValueError(f"Expected YAML mapping in {resolved}.")
     return model_cls.model_validate(data)
