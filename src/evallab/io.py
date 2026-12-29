@@ -32,6 +32,16 @@ def load_jsonl(path: Path, model_cls: type[T]) -> list[T]:
     return items
 
 
+def write_jsonl(path: Path, items: list[BaseModel]) -> Path:
+    """Serialize Pydantic models as newline-delimited JSON."""
+    resolved = path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with resolved.open("w", encoding="utf-8") as fh:
+        for item in items:
+            fh.write(item.model_dump_json() + "\n")
+    return resolved
+
+
 def load_yaml_config(path: Path, model_cls: type[T]) -> T:
     """Safely load a YAML config file using yaml.safe_load."""
     resolved = path.resolve()

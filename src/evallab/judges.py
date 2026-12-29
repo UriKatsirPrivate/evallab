@@ -7,6 +7,19 @@ import os
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+_JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "passed": {"type": "boolean", "description": "Whether the output satisfies the rubric."},
+        "probability": {
+            "type": "number",
+            "description": "Estimated probability in [0.0, 1.0] that the output satisfies the rubric.",
+        },
+        "reason": {"type": "string", "description": "Short factual justification."},
+    },
+    "required": ["passed", "probability", "reason"],
+}
+
 
 @dataclass(frozen=True)
 class JudgeVerdict:
@@ -14,6 +27,7 @@ class JudgeVerdict:
     probability: float | None = None
     reason: str = ""
     model: str = "mock"
+    confidence: float | None = None
 
 
 class Judge(Protocol):
@@ -39,11 +53,23 @@ class MockJudge:
         )
 
 
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return text
+
+
 class GeminiJudge:
     """Gemini judge supporting Interactions API (store=False) and Decisions API.
 
-    Defaults to `gemini-helium` for prose rubric judging or `gemini-decision-2`
+    Defaults to `gemini-helium` for structured rubric judging or `gemini-decision-2`
     for zero-output-token calibrated binary decisions (`use_decisions_api=True`).
+    Works with Vertex AI ADC (`vertexai=True`, `location="global"`) for all three
+    models (`gemini-helium`, `gemini-4-neon`, `gemini-decision-2`) as well as
+    Gemini Developer API (`GEMINI_API_KEY`).
     Requires optional dependency: `pip install evallab[gemini]`.
     """
 
@@ -56,6 +82,8 @@ class GeminiJudge:
         vertexai: bool = False,
         project: str | None = None,
         location: str = "global",
+        thinking_level: str | None = "low",
+        max_output_tokens: int = 1024,
         client: Any | None = None,
     ) -> None:
         self.model = "gemini-decision-2" if use_decisions_api and model == "gemini-helium" else model
@@ -64,6 +92,8 @@ class GeminiJudge:
         self.vertexai = vertexai
         self.project = project
         self.location = location
+        self.thinking_level = thinking_level
+        self.max_output_tokens = max_output_tokens
         self._client = client
 
     def _get_client(self) -> Any:
@@ -79,7 +109,17 @@ class GeminiJudge:
         if self.vertexai:
             proj = self.project or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
             if not proj:
+                try:
+                    import google.auth
+
+                    _, detected = google.auth.default()
+                    proj = (detected or "").strip()
+                except Exception:
+                    proj = ""
+            if not proj:
                 raise ValueError("Set GOOGLE_CLOUD_PROJECT or pass project=... for Vertex AI.")
+            # Vertex AI default API version (v1beta1) supports both Interactions and Decisions API
+            # on location="global". Do not force Developer API's "v1beta" here.
             self._client = genai.Client(vertexai=True, project=proj, location=self.location)
         else:
             api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -99,33 +139,61 @@ class GeminiJudge:
                 input=eval_input,
                 questions={
                     "passes_rubric": {
-                        "type": "yes_no",
-                        "question": f"Does the model output satisfy this rubric? {rubric}",
+                        "type": "noul",
+                        "instructions": f"Does the model output satisfy this rubric? {rubric}",
                     }
                 },
             )
             answers = getattr(resp, "answers", {}) or {}
             ans = answers.get("passes_rubric")
-            prob = float(getattr(ans, "probability", 0.0) or 0.0)
+            raw_prob = getattr(ans, "noul", None)
+            if raw_prob is None:
+                raw_prob = getattr(ans, "probability", 0.0)
+            prob = max(0.0, min(1.0, float(raw_prob or 0.0)))
+            conf_raw = getattr(ans, "confidence", None)
+            conf = float(conf_raw) if conf_raw is not None else None
             return JudgeVerdict(
                 passed=prob >= self.threshold,
                 probability=prob,
-                reason=f"Decisions API probability={prob:.3f}",
+                confidence=conf,
+                reason=(
+                    f"Decisions API noul={prob:.3f}"
+                    + (f", confidence={conf:.3f}" if conf is not None else "")
+                ),
                 model=self.model,
             )
 
         instruction = (
             "Evaluate the model output strictly against the rubric. "
-            'Return JSON only: {"passed": true|false, "probability": 0.0..1.0, "reason": "..."}'
+            'Return JSON matching the schema: {"passed": bool, "probability": 0.0..1.0, "reason": str}.'
         )
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.0,
+            "max_output_tokens": self.max_output_tokens,
+        }
+        if self.thinking_level:
+            gen_cfg["thinking_level"] = self.thinking_level
+
         interaction = client.interactions.create(
             model=self.model,
             system_instruction=instruction,
             input=f"{eval_input}\n\nRubric:\n{rubric}",
-            generation_config={"temperature": 0.0, "max_output_tokens": 256},
+            generation_config=gen_cfg,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _JUDGE_RESPONSE_SCHEMA,
+            },
             store=False,
         )
-        raw = str(getattr(interaction, "output_text", "") or "{}").strip()
+        raw = _strip_json_fences(str(getattr(interaction, "output_text", "") or ""))
+        if not raw:
+            return JudgeVerdict(
+                passed=False,
+                probability=0.0,
+                reason="Judge returned empty response (fail-closed).",
+                model=self.model,
+            )
         try:
             data = json.loads(raw)
         except ValueError:

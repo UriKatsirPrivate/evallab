@@ -10,10 +10,23 @@ Built as a lightweight, zero-SaaS Python library and CLI (`pip install evallab`)
 ## Quickstart
 
 ```bash
-uv sync --extra dev
+uv sync --extra dev --extra gemini
 uv run pytest
 
-# Run regression gate on synthetic Cloud Logging triage fixtures
+# Run live A/B regression check on the 100-case synthetic Cloud Logging triage suite
+uv run evallab run examples/cloud_logging_triage_100.jsonl \
+  --limit 10 \
+  --model gemini-helium \
+  --candidate-model gemini-4-neon \
+  --judge gemini-decision-2 \
+  --vertexai \
+  --out-dir reports/upgrade \
+  --html reports/upgrade/gate.html
+
+# Or dry-run offline with deterministic mocks
+uv run evallab run examples/cloud_logging_triage_100.jsonl --mock --limit 10 --candidate-model mock-cand
+
+# Run regression gate on existing JSONL trials
 uv run evallab gate examples/baseline.jsonl examples/candidate.jsonl --html reports/gate.html
 
 # Run judge calibration diagnostics on synthetic blinded labels

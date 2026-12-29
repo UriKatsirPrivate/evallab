@@ -3,8 +3,39 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from evallab.schemas import EvalRecord, InvariantResult
+
+SCHEMA_VIOLATION_PREFIXES = (
+    "invalid_json_output",
+    "json_output_not_object",
+    "missing_json_key:",
+    "wrong_json_type:",
+)
+
+
+def is_schema_violation(violation: str) -> bool:
+    """Return True if a violation string denotes a JSON or schema contract failure."""
+    return violation.startswith(SCHEMA_VIOLATION_PREFIXES)
+
+
+def _matches_json_type(value: Any, expected: str) -> bool:
+    if expected == "str":
+        return isinstance(value, str)
+    if expected == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "float":
+        return isinstance(value, float) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "bool":
+        return isinstance(value, bool)
+    if expected == "list":
+        return isinstance(value, list)
+    if expected == "dict":
+        return isinstance(value, dict)
+    return False
 
 
 def evaluate_record(
@@ -21,11 +52,34 @@ def evaluate_record(
     violations: list[str] = []
     receipt_vetoed = False
 
-    if record.require_valid_json:
+    needs_json = (
+        record.require_valid_json
+        or bool(record.expected_json_keys)
+        or bool(record.expected_json_types)
+    )
+    if needs_json:
         try:
-            json.loads(record.output_text)
+            parsed = json.loads(record.output_text)
         except (ValueError, TypeError):
             violations.append("invalid_json_output")
+        else:
+            if record.expected_json_keys or record.expected_json_types:
+                if not isinstance(parsed, dict):
+                    violations.append("json_output_not_object")
+                else:
+                    seen_missing: set[str] = set()
+                    for key in record.expected_json_keys:
+                        if key not in parsed:
+                            seen_missing.add(key)
+                            violations.append(f"missing_json_key:{key}")
+                    for key, expected_type in record.expected_json_types.items():
+                        if key not in parsed:
+                            if key not in seen_missing:
+                                seen_missing.add(key)
+                                violations.append(f"missing_json_key:{key}")
+                        elif not _matches_json_type(parsed[key], expected_type):
+                            actual = type(parsed[key]).__name__
+                            violations.append(f"wrong_json_type:{key}:{expected_type}:{actual}")
 
     for sub in record.required_substrings:
         if sub not in record.output_text:

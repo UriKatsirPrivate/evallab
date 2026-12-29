@@ -6,8 +6,15 @@ import math
 import random
 from collections import defaultdict
 
-from evallab.invariants import evaluate_record
-from evallab.schemas import CaseComparison, EvalRecord, GateConfig, GateReport
+from evallab.invariants import evaluate_record, is_schema_violation
+from evallab.schemas import (
+    CaseComparison,
+    EvalRecord,
+    GateConfig,
+    GateReport,
+    SchemaBreakageDiff,
+    ToolCallBreakageDiff,
+)
 
 
 def exact_mcnemar_p_value(b_improved: int, c_regressed: int) -> float:
@@ -67,6 +74,8 @@ def gate(
         raise ValueError("No overlapping case_id entries between baseline and candidate.")
 
     case_comparisons: list[CaseComparison] = []
+    schema_breakages: list[SchemaBreakageDiff] = []
+    tool_call_breakages: list[ToolCallBreakageDiff] = []
     clusters: dict[str, list[float]] = defaultdict(list)
 
     b_improved = 0
@@ -83,20 +92,33 @@ def gate(
         group_id = c_recs[0].cluster_key
 
         b_outcomes: list[bool] = []
+        b_schema_viols: set[str] = set()
+        b_schema_clean = 0
+        has_schema_contract = False
         for r in b_recs:
+            if r.require_valid_json or r.expected_json_keys or r.expected_json_types:
+                has_schema_contract = True
             res = evaluate_record(
                 r,
                 strict_conjunction=cfg.strict_conjunction,
                 require_receipt_grounding=cfg.require_receipt_grounding,
             )
             b_outcomes.append(res.passed)
+            sv = [v for v in res.violations if is_schema_violation(v)]
+            b_schema_viols.update(sv)
+            if not sv:
+                b_schema_clean += 1
             if r.cost_usd is not None:
                 base_costs.append(r.cost_usd)
 
         c_outcomes: list[bool] = []
         c_violations: list[str] = []
+        c_schema_viols: set[str] = set()
+        c_schema_clean = 0
         c_vetoes = 0
         for r in c_recs:
+            if r.require_valid_json or r.expected_json_keys or r.expected_json_types:
+                has_schema_contract = True
             res = evaluate_record(
                 r,
                 strict_conjunction=cfg.strict_conjunction,
@@ -106,11 +128,68 @@ def gate(
             if res.violations:
                 cand_invariant_failures += 1
                 c_violations.extend(res.violations)
+            sv = [v for v in res.violations if is_schema_violation(v)]
+            c_schema_viols.update(sv)
+            if not sv:
+                c_schema_clean += 1
             if res.receipt_vetoed:
                 cand_receipt_vetoes += 1
                 c_vetoes += 1
             if r.cost_usd is not None:
                 cand_costs.append(r.cost_usd)
+
+        b_valid_json_rate = b_schema_clean / len(b_recs)
+        c_valid_json_rate = c_schema_clean / len(c_recs)
+        new_schema_viols = sorted(c_schema_viols - b_schema_viols)
+        if has_schema_contract and (
+            new_schema_viols or c_valid_json_rate < b_valid_json_rate
+        ):
+            schema_breakages.append(
+                SchemaBreakageDiff(
+                    case_id=cid,
+                    group_id=group_id,
+                    baseline_valid_json_rate=round(b_valid_json_rate, 4),
+                    candidate_valid_json_rate=round(c_valid_json_rate, 4),
+                    new_schema_violations=new_schema_viols or sorted(c_schema_viols),
+                )
+            )
+
+        baseline_tools = sorted({rec_t.tool_name for r in b_recs for rec_t in r.receipts if rec_t.ok})
+        candidate_tools = sorted({rec_t.tool_name for r in c_recs for rec_t in r.receipts if rec_t.ok})
+        dropped_tools = sorted(set(baseline_tools) - set(candidate_tools))
+        added_tools = sorted(set(candidate_tools) - set(baseline_tools))
+        missing_req_tools = sorted(
+            {
+                v.removeprefix("missing_required_tool:")
+                for v in c_violations
+                if v.startswith("missing_required_tool:")
+            }
+        )
+        forbidden_called = sorted(
+            {
+                rec_t.tool_name
+                for r in c_recs
+                for rec_t in r.receipts
+                if rec_t.tool_name in set(r.forbidden_tools)
+            }
+        )
+        failed_tools = sorted(
+            {rec_t.tool_name for r in c_recs for rec_t in r.receipts if not rec_t.ok}
+        )
+        if dropped_tools or missing_req_tools or forbidden_called or failed_tools:
+            tool_call_breakages.append(
+                ToolCallBreakageDiff(
+                    case_id=cid,
+                    group_id=group_id,
+                    baseline_tools=baseline_tools,
+                    candidate_tools=candidate_tools,
+                    dropped_tools=dropped_tools,
+                    added_tools=added_tools,
+                    missing_required_tools=missing_req_tools,
+                    forbidden_tools_called=forbidden_called,
+                    failed_tools=failed_tools,
+                )
+            )
 
         b_rate = sum(b_outcomes) / len(b_outcomes)
         c_rate = sum(c_outcomes) / len(c_outcomes)
@@ -223,6 +302,10 @@ def gate(
         candidate_pass_all_k=round(cand_pass_all_k, 4),
         candidate_hard_invariant_failures=cand_invariant_failures,
         candidate_receipt_vetoes=cand_receipt_vetoes,
+        schema_breakage_count=len(schema_breakages),
+        tool_call_breakage_count=len(tool_call_breakages),
+        schema_breakages=schema_breakages,
+        tool_call_breakages=tool_call_breakages,
         baseline_mean_cost_usd=round(base_mean_cost, 6) if base_mean_cost is not None else None,
         candidate_mean_cost_usd=round(cand_mean_cost, 6) if cand_mean_cost is not None else None,
         cases=case_comparisons,

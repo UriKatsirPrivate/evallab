@@ -32,6 +32,10 @@ class EvalRecord(BaseModel):
     required_substrings: list[str] = Field(default_factory=list)
     forbidden_substrings: list[str] = Field(default_factory=list)
     require_valid_json: bool = False
+    expected_json_keys: list[str] = Field(default_factory=list)
+    expected_json_types: dict[
+        str, Literal["str", "int", "float", "number", "bool", "list", "dict"]
+    ] = Field(default_factory=dict)
     latency_ms: float | None = Field(default=None, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     output_tokens: int | None = Field(default=None, ge=0)
@@ -40,6 +44,59 @@ class EvalRecord(BaseModel):
     @property
     def cluster_key(self) -> str:
         return self.group_id or self.case_id
+
+
+class ToolFixture(BaseModel):
+    """Deterministic simulated tool response used by `evallab run`."""
+
+    receipt_id: str = Field(min_length=1)
+    ok: bool = True
+    response: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvalCase(BaseModel):
+    """One benchmark case executed by `evallab run` to produce EvalRecord trials."""
+
+    case_id: str = Field(min_length=1)
+    group_id: str | None = None
+    persona: Literal["standard", "novice", "skeptical", "confused"] = "standard"
+    prompt: str = Field(min_length=1)
+    rubric: str = ""
+    tool_fixtures: dict[str, ToolFixture] = Field(default_factory=dict)
+    required_tools: list[str] = Field(default_factory=list)
+    forbidden_tools: list[str] = Field(default_factory=list)
+    required_substrings: list[str] = Field(default_factory=list)
+    forbidden_substrings: list[str] = Field(default_factory=list)
+    require_valid_json: bool = False
+    expected_json_keys: list[str] = Field(default_factory=list)
+    expected_json_types: dict[
+        str, Literal["str", "int", "float", "number", "bool", "list", "dict"]
+    ] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SchemaBreakageDiff(BaseModel):
+    """Schema or JSON contract regressions introduced by the candidate."""
+
+    case_id: str
+    group_id: str
+    baseline_valid_json_rate: float
+    candidate_valid_json_rate: float
+    new_schema_violations: list[str] = Field(default_factory=list)
+
+
+class ToolCallBreakageDiff(BaseModel):
+    """Tool-calling contract regressions introduced by the candidate."""
+
+    case_id: str
+    group_id: str
+    baseline_tools: list[str] = Field(default_factory=list)
+    candidate_tools: list[str] = Field(default_factory=list)
+    dropped_tools: list[str] = Field(default_factory=list)
+    added_tools: list[str] = Field(default_factory=list)
+    missing_required_tools: list[str] = Field(default_factory=list)
+    forbidden_tools_called: list[str] = Field(default_factory=list)
+    failed_tools: list[str] = Field(default_factory=list)
 
 
 class InvariantResult(BaseModel):
@@ -101,6 +158,10 @@ class GateReport(BaseModel):
     candidate_pass_all_k: float
     candidate_hard_invariant_failures: int
     candidate_receipt_vetoes: int
+    schema_breakage_count: int = 0
+    tool_call_breakage_count: int = 0
+    schema_breakages: list[SchemaBreakageDiff] = Field(default_factory=list)
+    tool_call_breakages: list[ToolCallBreakageDiff] = Field(default_factory=list)
     baseline_mean_cost_usd: float | None = None
     candidate_mean_cost_usd: float | None = None
     cases: list[CaseComparison] = Field(default_factory=list)

@@ -26,10 +26,46 @@ def render_gate_markdown(report: GateReport) -> str:
         f"cand {report.candidate_pass_at_k:.1%}/{report.candidate_pass_all_k:.1%}",
         f"- **Hard invariant failures / Receipt vetoes:** "
         f"{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}",
+        f"- **Schema / Tool-call breakages:** "
+        f"{report.schema_breakage_count} / {report.tool_call_breakage_count}",
         "",
         "## Reasons",
     ]
     lines.extend(f"- {r}" for r in report.reasons)
+    if report.schema_breakages:
+        lines.extend(
+            [
+                "",
+                "## Schema Breakage Diff",
+                "",
+                "| Case | Group | Base Valid JSON | Cand Valid JSON | New Schema Violations |",
+                "|---|---|---:|---:|---|",
+            ]
+        )
+        for sb in report.schema_breakages:
+            viols = ", ".join(sb.new_schema_violations) if sb.new_schema_violations else "—"
+            lines.append(
+                f"| `{sb.case_id}` | `{sb.group_id}` | {sb.baseline_valid_json_rate:.0%} | "
+                f"{sb.candidate_valid_json_rate:.0%} | {viols} |"
+            )
+    if report.tool_call_breakages:
+        lines.extend(
+            [
+                "",
+                "## Tool-Call Breakage Diff",
+                "",
+                "| Case | Group | Dropped Tools | Missing Required | Forbidden Called | Failed Tools |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for tb in report.tool_call_breakages:
+            dropped = ", ".join(tb.dropped_tools) if tb.dropped_tools else "—"
+            missing = ", ".join(tb.missing_required_tools) if tb.missing_required_tools else "—"
+            forbid = ", ".join(tb.forbidden_tools_called) if tb.forbidden_tools_called else "—"
+            failed = ", ".join(tb.failed_tools) if tb.failed_tools else "—"
+            lines.append(
+                f"| `{tb.case_id}` | `{tb.group_id}` | {dropped} | {missing} | {forbid} | {failed} |"
+            )
     lines.extend(
         [
             "",
@@ -62,13 +98,50 @@ def render_gate_html(report: GateReport) -> str:
         "</tr>"
         for c in report.cases
     )
+    schema_section = ""
+    if report.schema_breakages:
+        s_rows = "".join(
+            "<tr>"
+            f"<td><code>{_e(sb.case_id)}</code></td>"
+            f"<td><code>{_e(sb.group_id)}</code></td>"
+            f"<td>{_e(f'{sb.baseline_valid_json_rate:.0%}')}</td>"
+            f"<td>{_e(f'{sb.candidate_valid_json_rate:.0%}')}</td>"
+            f"<td>{_e(', '.join(sb.new_schema_violations) if sb.new_schema_violations else '—')}</td>"
+            "</tr>"
+            for sb in report.schema_breakages
+        )
+        schema_section = (
+            "<h2>Schema Breakage Diff</h2><table><thead><tr>"
+            "<th>Case</th><th>Group</th><th>Base Valid JSON</th><th>Cand Valid JSON</th><th>New Schema Violations</th>"
+            f"</tr></thead><tbody>{s_rows}</tbody></table>\n"
+        )
+
+    tool_section = ""
+    if report.tool_call_breakages:
+        t_rows = "".join(
+            "<tr>"
+            f"<td><code>{_e(tb.case_id)}</code></td>"
+            f"<td><code>{_e(tb.group_id)}</code></td>"
+            f"<td>{_e(', '.join(tb.dropped_tools) if tb.dropped_tools else '—')}</td>"
+            f"<td>{_e(', '.join(tb.missing_required_tools) if tb.missing_required_tools else '—')}</td>"
+            f"<td>{_e(', '.join(tb.forbidden_tools_called) if tb.forbidden_tools_called else '—')}</td>"
+            f"<td>{_e(', '.join(tb.failed_tools) if tb.failed_tools else '—')}</td>"
+            "</tr>"
+            for tb in report.tool_call_breakages
+        )
+        tool_section = (
+            "<h2>Tool-Call Breakage Diff</h2><table><thead><tr>"
+            "<th>Case</th><th>Group</th><th>Dropped Tools</th><th>Missing Required</th><th>Forbidden Called</th><th>Failed Tools</th>"
+            f"</tr></thead><tbody>{t_rows}</tbody></table>\n"
+        )
+
     return (
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n"
         f"<title>evallab Gate — {_e(report.verdict)}</title>\n"
         "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111827}"
         ".badge{display:inline-block;padding:.25rem .75rem;border-radius:999px;color:#fff;font-weight:700}"
-        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.75rem;margin:1rem 0}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:1rem 0}"
         ".card{border:1px solid #e5e7eb;border-radius:8px;padding:.75rem}"
         "table{width:100%;border-collapse:collapse;margin-top:1rem}th,td{border-bottom:1px solid #e5e7eb;padding:.5rem;text-align:left}"
         "th{background:#f9fafb}</style>\n</head>\n<body>\n"
@@ -78,8 +151,11 @@ def render_gate_html(report: GateReport) -> str:
         f"<div class=\"card\"><strong>Delta (Cluster CI)</strong><div>{_e(f'{report.delta_pass_rate:+.1%} [{report.ci_low:+.1%}, {report.ci_high:+.1%}]')}</div></div>"
         f"<div class=\"card\"><strong>Exact McNemar</strong><div>{_e(f'{report.mcnemar_b_improved}↑ / {report.mcnemar_c_regressed}↓ (p={report.mcnemar_p_value:.4f})')}</div></div>"
         f"<div class=\"card\"><strong>Hard / Receipt Vetoes</strong><div>{_e(f'{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}')}</div></div>"
+        f"<div class=\"card\"><strong>Schema / Tool Breakages</strong><div>{_e(f'{report.schema_breakage_count} / {report.tool_call_breakage_count}')}</div></div>"
         "</div>\n"
         f"<h2>Reasons</h2><ul>{reason_items}</ul>\n"
+        f"{schema_section}"
+        f"{tool_section}"
         "<h2>Case Breakdown</h2><table><thead><tr>"
         "<th>Case</th><th>Group</th><th>Base</th><th>Cand</th><th>Direction</th><th>Violations</th>"
         f"</tr></thead><tbody>{rows}</tbody></table>\n</body>\n</html>\n"

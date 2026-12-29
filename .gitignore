@@ -7,4 +7,5 @@ build/
 *.egg-info/
 .DS_Store
 reports/
+runs/
 .env
