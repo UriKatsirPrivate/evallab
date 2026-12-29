@@ -1,0 +1,155 @@
+"""XSS-safe HTML and Markdown report generators for evallab."""
+
+from __future__ import annotations
+
+import html
+
+from evallab.schemas import CalibrationReport, GateReport
+
+
+def _e(value: object) -> str:
+    """Escape every dynamic value before interpolating into HTML."""
+    return html.escape(str(value), quote=True)
+
+
+def render_gate_markdown(report: GateReport) -> str:
+    lines = [
+        f"# evallab Regression Gate — {report.verdict}",
+        "",
+        f"- **Cases / Clusters:** {report.case_count} / {report.cluster_count}",
+        f"- **Baseline → Candidate:** {report.baseline_pass_rate:.1%} → {report.candidate_pass_rate:.1%} "
+        f"(Δ {report.delta_pass_rate:+.1%}, 95% cluster CI [{report.ci_low:+.1%}, {report.ci_high:+.1%}])",
+        f"- **Exact McNemar:** {report.mcnemar_b_improved} improved / {report.mcnemar_c_regressed} regressed "
+        f"(p={report.mcnemar_p_value:.4f})",
+        f"- **Stability (`pass@k` / `pass^k`):** "
+        f"base {report.baseline_pass_at_k:.1%}/{report.baseline_pass_all_k:.1%} → "
+        f"cand {report.candidate_pass_at_k:.1%}/{report.candidate_pass_all_k:.1%}",
+        f"- **Hard invariant failures / Receipt vetoes:** "
+        f"{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}",
+        "",
+        "## Reasons",
+    ]
+    lines.extend(f"- {r}" for r in report.reasons)
+    lines.extend(
+        [
+            "",
+            "## Case Breakdown",
+            "",
+            "| Case | Group | Base | Cand | Direction | Violations |",
+            "|---|---|---:|---:|---|---|",
+        ]
+    )
+    for c in report.cases:
+        viols = ", ".join(c.candidate_violations) if c.candidate_violations else "—"
+        lines.append(
+            f"| `{c.case_id}` | `{c.group_id}` | {c.baseline_pass_rate:.0%} | "
+            f"{c.candidate_pass_rate:.0%} | {c.direction} | {viols} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_gate_html(report: GateReport) -> str:
+    badge_bg = "#166534" if report.verdict == "SHIP" else "#991b1b"
+    reason_items = "".join(f"<li>{_e(r)}</li>" for r in report.reasons)
+    rows = "".join(
+        "<tr>"
+        f"<td><code>{_e(c.case_id)}</code></td>"
+        f"<td><code>{_e(c.group_id)}</code></td>"
+        f"<td>{_e(f'{c.baseline_pass_rate:.0%}')}</td>"
+        f"<td>{_e(f'{c.candidate_pass_rate:.0%}')}</td>"
+        f"<td>{_e(c.direction)}</td>"
+        f"<td>{_e(', '.join(c.candidate_violations) if c.candidate_violations else '—')}</td>"
+        "</tr>"
+        for c in report.cases
+    )
+    return (
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n"
+        f"<title>evallab Gate — {_e(report.verdict)}</title>\n"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111827}"
+        ".badge{display:inline-block;padding:.25rem .75rem;border-radius:999px;color:#fff;font-weight:700}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.75rem;margin:1rem 0}"
+        ".card{border:1px solid #e5e7eb;border-radius:8px;padding:.75rem}"
+        "table{width:100%;border-collapse:collapse;margin-top:1rem}th,td{border-bottom:1px solid #e5e7eb;padding:.5rem;text-align:left}"
+        "th{background:#f9fafb}</style>\n</head>\n<body>\n"
+        f"<h1>evallab Regression Gate <span class=\"badge\" style=\"background:{badge_bg}\">{_e(report.verdict)}</span></h1>\n"
+        "<div class=\"grid\">"
+        f"<div class=\"card\"><strong>Pass Rate</strong><div>{_e(f'{report.baseline_pass_rate:.1%} → {report.candidate_pass_rate:.1%}')}</div></div>"
+        f"<div class=\"card\"><strong>Delta (Cluster CI)</strong><div>{_e(f'{report.delta_pass_rate:+.1%} [{report.ci_low:+.1%}, {report.ci_high:+.1%}]')}</div></div>"
+        f"<div class=\"card\"><strong>Exact McNemar</strong><div>{_e(f'{report.mcnemar_b_improved}↑ / {report.mcnemar_c_regressed}↓ (p={report.mcnemar_p_value:.4f})')}</div></div>"
+        f"<div class=\"card\"><strong>Hard / Receipt Vetoes</strong><div>{_e(f'{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}')}</div></div>"
+        "</div>\n"
+        f"<h2>Reasons</h2><ul>{reason_items}</ul>\n"
+        "<h2>Case Breakdown</h2><table><thead><tr>"
+        "<th>Case</th><th>Group</th><th>Base</th><th>Cand</th><th>Direction</th><th>Violations</th>"
+        f"</tr></thead><tbody>{rows}</tbody></table>\n</body>\n</html>\n"
+    )
+
+
+def render_calibration_markdown(report: CalibrationReport) -> str:
+    status = "CALIBRATED" if report.calibrated else "UNCALIBRATED"
+    rg = f"{report.rogan_gladen_pass_rate:.1%}" if report.rogan_gladen_pass_rate is not None else "n/a"
+    ece = f"{report.ece:.3f}" if report.ece is not None else "n/a"
+    pos = (
+        f"{report.position_flip_rate:.1%} ({report.position_probe_count} probes)"
+        if report.position_flip_rate is not None
+        else "n/a"
+    )
+    verb = (
+        f"{report.verbosity_bias_ratio:.2f}× "
+        f"(FP {report.verbosity_fp_mean_tokens:.0f} vs TN {report.verbosity_tn_mean_tokens:.0f} tok)"
+        if report.verbosity_bias_ratio is not None
+        and report.verbosity_fp_mean_tokens is not None
+        and report.verbosity_tn_mean_tokens is not None
+        else "n/a"
+    )
+    lines = [
+        f"# evallab Judge Calibration — {status}",
+        "",
+        f"- **Judge:** `{report.judge_model}` ({report.sample_count} human-labeled samples)",
+        f"- **Cohen's κ / Agreement:** {report.cohens_kappa:.3f} / {report.agreement_rate:.1%}",
+        f"- **Confusion Matrix:** TP={report.tp}, FP={report.fp}, TN={report.tn}, FN={report.fn} "
+        f"(FPR={report.fpr:.1%}, FNR={report.fnr:.1%})",
+        f"- **Pass Rate (Human / Raw Judge / Rogan–Gladen):** "
+        f"{report.human_pass_rate:.1%} / {report.raw_judge_pass_rate:.1%} / {rg}",
+        f"- **ECE:** {ece}",
+        f"- **Position-Bias Flip Rate:** {pos}",
+        f"- **Verbosity Bias (FP vs TN tokens):** {verb}",
+        "",
+        "## Verdict Reasons",
+    ]
+    lines.extend(f"- {r}" for r in report.reasons)
+    return "\n".join(lines) + "\n"
+
+
+def render_calibration_html(report: CalibrationReport) -> str:
+    status = "CALIBRATED" if report.calibrated else "UNCALIBRATED"
+    badge_bg = "#166534" if report.calibrated else "#991b1b"
+    rg = f"{report.rogan_gladen_pass_rate:.1%}" if report.rogan_gladen_pass_rate is not None else "n/a"
+    ece = f"{report.ece:.3f}" if report.ece is not None else "n/a"
+    pos = f"{report.position_flip_rate:.1%}" if report.position_flip_rate is not None else "n/a"
+    verb = f"{report.verbosity_bias_ratio:.2f}×" if report.verbosity_bias_ratio is not None else "n/a"
+    reason_items = "".join(f"<li>{_e(r)}</li>" for r in report.reasons)
+    return (
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n"
+        f"<title>evallab Calibration — {_e(status)}</title>\n"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111827}"
+        ".badge{display:inline-block;padding:.25rem .75rem;border-radius:999px;color:#fff;font-weight:700}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.75rem;margin:1rem 0}"
+        ".card{border:1px solid #e5e7eb;border-radius:8px;padding:.75rem}"
+        "table{border-collapse:collapse;margin-top:1rem}th,td{border:1px solid #e5e7eb;padding:.5rem .9rem;text-align:center}"
+        "th{background:#f9fafb}</style>\n</head>\n<body>\n"
+        f"<h1>evallab Judge Calibration <span class=\"badge\" style=\"background:{badge_bg}\">{_e(status)}</span></h1>\n"
+        f"<p><strong>Judge:</strong> <code>{_e(report.judge_model)}</code> · <strong>Samples:</strong> {_e(report.sample_count)}</p>\n"
+        "<div class=\"grid\">"
+        f"<div class=\"card\"><strong>Cohen's κ</strong><div>{_e(f'{report.cohens_kappa:.3f}')}</div></div>"
+        f"<div class=\"card\"><strong>FPR / FNR</strong><div>{_e(f'{report.fpr:.1%} / {report.fnr:.1%}')}</div></div>"
+        f"<div class=\"card\"><strong>Human / Raw / R-G Rate</strong><div>{_e(f'{report.human_pass_rate:.1%} / {report.raw_judge_pass_rate:.1%} / {rg}')}</div></div>"
+        f"<div class=\"card\"><strong>ECE / Pos Flip / Verbosity</strong><div>{_e(f'{ece} / {pos} / {verb}')}</div></div>"
+        "</div>\n"
+        "<h2>Confusion Matrix</h2><table><thead><tr><th></th><th>Judge PASS</th><th>Judge FAIL</th></tr></thead>"
+        f"<tbody><tr><th>Human PASS</th><td>{_e(report.tp)}</td><td>{_e(report.fn)}</td></tr>"
+        f"<tr><th>Human FAIL</th><td>{_e(report.fp)}</td><td>{_e(report.tn)}</td></tr></tbody></table>\n"
+        f"<h2>Reasons</h2><ul>{reason_items}</ul>\n</body>\n</html>\n"
+    )

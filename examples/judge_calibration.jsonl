@@ -1,0 +1,10 @@
+{"case_id":"cal-01","human_pass":true,"judge_pass":true,"judge_probability":0.91,"output_tokens":180,"judge_model":"gemini-helium"}
+{"case_id":"cal-02","human_pass":true,"judge_pass":true,"judge_probability":0.88,"output_tokens":210,"judge_model":"gemini-helium"}
+{"case_id":"cal-03","human_pass":true,"judge_pass":true,"judge_probability":0.94,"output_tokens":160,"judge_model":"gemini-helium"}
+{"case_id":"cal-04","human_pass":true,"judge_pass":false,"judge_probability":0.42,"output_tokens":75,"judge_model":"gemini-helium"}
+{"case_id":"cal-05","human_pass":false,"judge_pass":true,"judge_probability":0.84,"output_tokens":520,"judge_model":"gemini-helium"}
+{"case_id":"cal-06","human_pass":false,"judge_pass":true,"judge_probability":0.79,"output_tokens":490,"judge_model":"gemini-helium"}
+{"case_id":"cal-07","human_pass":false,"judge_pass":false,"judge_probability":0.15,"output_tokens":110,"judge_model":"gemini-helium"}
+{"case_id":"cal-08","human_pass":false,"judge_pass":false,"judge_probability":0.12,"output_tokens":95,"judge_model":"gemini-helium"}
+{"case_id":"cal-09","human_pass":false,"judge_pass":false,"judge_probability":0.18,"output_tokens":130,"judge_model":"gemini-helium"}
+{"case_id":"cal-10","human_pass":true,"judge_pass":true,"judge_probability":0.90,"output_tokens":200,"judge_model":"gemini-helium"}

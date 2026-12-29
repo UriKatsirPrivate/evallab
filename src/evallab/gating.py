@@ -1,0 +1,229 @@
+"""Statistical regression gating: cluster bootstrap, exact McNemar, pass^k."""
+
+from __future__ import annotations
+
+import math
+import random
+from collections import defaultdict
+
+from evallab.invariants import evaluate_record
+from evallab.schemas import CaseComparison, EvalRecord, GateConfig, GateReport
+
+
+def exact_mcnemar_p_value(b_improved: int, c_regressed: int) -> float:
+    """Exact two-sided binomial McNemar p-value on discordant case pairs."""
+    n = b_improved + c_regressed
+    if n == 0:
+        return 1.0
+    k = min(b_improved, c_regressed)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2**n)
+    return min(1.0, 2.0 * tail)
+
+
+def _cluster_bootstrap_delta_ci(
+    cluster_deltas: list[list[float]],
+    *,
+    alpha: float,
+    samples: int,
+    seed: int,
+) -> tuple[float, float]:
+    """Paired bootstrap CI resampling whole clusters (group_id) with replacement."""
+    if not cluster_deltas:
+        return 0.0, 0.0
+    rng = random.Random(seed)
+    n_clusters = len(cluster_deltas)
+    means: list[float] = []
+    for _ in range(samples):
+        total = 0.0
+        count = 0
+        for _ in range(n_clusters):
+            cluster = cluster_deltas[rng.randrange(n_clusters)]
+            total += sum(cluster)
+            count += len(cluster)
+        means.append(total / count if count else 0.0)
+    means.sort()
+    low_idx = max(0, min(samples - 1, int(math.floor((alpha / 2.0) * samples))))
+    high_idx = max(0, min(samples - 1, int(math.ceil((1.0 - alpha / 2.0) * samples)) - 1))
+    return means[low_idx], means[high_idx]
+
+
+def gate(
+    baseline: list[EvalRecord],
+    candidate: list[EvalRecord],
+    config: GateConfig | None = None,
+) -> GateReport:
+    """Compare baseline vs. candidate runs and emit a SHIP or HOLD verdict."""
+    cfg = config or GateConfig()
+
+    base_by_case: dict[str, list[EvalRecord]] = defaultdict(list)
+    cand_by_case: dict[str, list[EvalRecord]] = defaultdict(list)
+    for rec in baseline:
+        base_by_case[rec.case_id].append(rec)
+    for rec in candidate:
+        cand_by_case[rec.case_id].append(rec)
+
+    common_cases = sorted(set(base_by_case) & set(cand_by_case))
+    if not common_cases:
+        raise ValueError("No overlapping case_id entries between baseline and candidate.")
+
+    case_comparisons: list[CaseComparison] = []
+    clusters: dict[str, list[float]] = defaultdict(list)
+
+    b_improved = 0
+    c_regressed = 0
+    cand_invariant_failures = 0
+    cand_receipt_vetoes = 0
+
+    base_costs: list[float] = []
+    cand_costs: list[float] = []
+
+    for cid in common_cases:
+        b_recs = sorted(base_by_case[cid], key=lambda r: r.run_index)
+        c_recs = sorted(cand_by_case[cid], key=lambda r: r.run_index)
+        group_id = c_recs[0].cluster_key
+
+        b_outcomes: list[bool] = []
+        for r in b_recs:
+            res = evaluate_record(
+                r,
+                strict_conjunction=cfg.strict_conjunction,
+                require_receipt_grounding=cfg.require_receipt_grounding,
+            )
+            b_outcomes.append(res.passed)
+            if r.cost_usd is not None:
+                base_costs.append(r.cost_usd)
+
+        c_outcomes: list[bool] = []
+        c_violations: list[str] = []
+        c_vetoes = 0
+        for r in c_recs:
+            res = evaluate_record(
+                r,
+                strict_conjunction=cfg.strict_conjunction,
+                require_receipt_grounding=cfg.require_receipt_grounding,
+            )
+            c_outcomes.append(res.passed)
+            if res.violations:
+                cand_invariant_failures += 1
+                c_violations.extend(res.violations)
+            if res.receipt_vetoed:
+                cand_receipt_vetoes += 1
+                c_vetoes += 1
+            if r.cost_usd is not None:
+                cand_costs.append(r.cost_usd)
+
+        b_rate = sum(b_outcomes) / len(b_outcomes)
+        c_rate = sum(c_outcomes) / len(c_outcomes)
+        b_maj = b_rate >= 0.5
+        c_maj = c_rate >= 0.5
+
+        if not b_maj and c_maj:
+            b_improved += 1
+            direction = "improved"
+        elif b_maj and not c_maj:
+            c_regressed += 1
+            direction = "regressed"
+        elif c_rate > b_rate:
+            direction = "improved"
+        elif c_rate < b_rate:
+            direction = "regressed"
+        else:
+            direction = "unchanged"
+
+        clusters[group_id].append(c_rate - b_rate)
+        case_comparisons.append(
+            CaseComparison(
+                case_id=cid,
+                group_id=group_id,
+                baseline_pass_rate=round(b_rate, 4),
+                candidate_pass_rate=round(c_rate, 4),
+                baseline_pass_all_k=all(b_outcomes),
+                candidate_pass_all_k=all(c_outcomes),
+                baseline_pass_any_k=any(b_outcomes),
+                candidate_pass_any_k=any(c_outcomes),
+                candidate_violations=sorted(set(c_violations)),
+                candidate_receipt_vetoes=c_vetoes,
+                direction=direction,
+            )
+        )
+
+    n_cases = len(case_comparisons)
+    base_pass_rate = sum(c.baseline_pass_rate for c in case_comparisons) / n_cases
+    cand_pass_rate = sum(c.candidate_pass_rate for c in case_comparisons) / n_cases
+    delta = cand_pass_rate - base_pass_rate
+
+    ci_low, ci_high = _cluster_bootstrap_delta_ci(
+        list(clusters.values()),
+        alpha=cfg.alpha,
+        samples=cfg.bootstrap_samples,
+        seed=cfg.seed,
+    )
+    p_val = exact_mcnemar_p_value(b_improved, c_regressed)
+
+    base_pass_at_k = sum(c.baseline_pass_any_k for c in case_comparisons) / n_cases
+    cand_pass_at_k = sum(c.candidate_pass_any_k for c in case_comparisons) / n_cases
+    base_pass_all_k = sum(c.baseline_pass_all_k for c in case_comparisons) / n_cases
+    cand_pass_all_k = sum(c.candidate_pass_all_k for c in case_comparisons) / n_cases
+
+    base_mean_cost = sum(base_costs) / len(base_costs) if base_costs else None
+    cand_mean_cost = sum(cand_costs) / len(cand_costs) if cand_costs else None
+
+    reasons: list[str] = []
+    if cand_invariant_failures > cfg.max_hard_invariant_failures:
+        reasons.append(
+            f"Hard invariant/receipt violations ({cand_invariant_failures}) exceeded cap "
+            f"({cfg.max_hard_invariant_failures})."
+        )
+    if delta < cfg.min_delta:
+        reasons.append(
+            f"Pass-rate delta ({delta:+.3f}) fell below min_delta ({cfg.min_delta:+.3f})."
+        )
+    if ci_low < cfg.max_regression_ci_low:
+        reasons.append(
+            f"Clustered bootstrap CI lower bound ({ci_low:+.3f}) crossed regression floor "
+            f"({cfg.max_regression_ci_low:+.3f})."
+        )
+    if c_regressed > b_improved and p_val < cfg.alpha:
+        reasons.append(
+            f"Exact McNemar detected significant net regression "
+            f"({c_regressed} regressed vs {b_improved} improved, p={p_val:.4f})."
+        )
+    if (
+        cfg.max_cost_increase_ratio is not None
+        and base_mean_cost
+        and cand_mean_cost is not None
+    ):
+        ratio = (cand_mean_cost - base_mean_cost) / base_mean_cost
+        if ratio > cfg.max_cost_increase_ratio:
+            reasons.append(
+                f"Mean cost increased by {ratio:.1%}, exceeding limit "
+                f"({cfg.max_cost_increase_ratio:.1%})."
+            )
+
+    verdict = "HOLD" if reasons else "SHIP"
+    if not reasons:
+        reasons.append("Candidate cleared statistical gate and all hard invariants.")
+
+    return GateReport(
+        verdict=verdict,
+        reasons=reasons,
+        case_count=n_cases,
+        cluster_count=len(clusters),
+        baseline_pass_rate=round(base_pass_rate, 4),
+        candidate_pass_rate=round(cand_pass_rate, 4),
+        delta_pass_rate=round(delta, 4),
+        ci_low=round(ci_low, 4),
+        ci_high=round(ci_high, 4),
+        mcnemar_b_improved=b_improved,
+        mcnemar_c_regressed=c_regressed,
+        mcnemar_p_value=round(p_val, 6),
+        baseline_pass_at_k=round(base_pass_at_k, 4),
+        candidate_pass_at_k=round(cand_pass_at_k, 4),
+        baseline_pass_all_k=round(base_pass_all_k, 4),
+        candidate_pass_all_k=round(cand_pass_all_k, 4),
+        candidate_hard_invariant_failures=cand_invariant_failures,
+        candidate_receipt_vetoes=cand_receipt_vetoes,
+        baseline_mean_cost_usd=round(base_mean_cost, 6) if base_mean_cost is not None else None,
+        candidate_mean_cost_usd=round(cand_mean_cost, 6) if cand_mean_cost is not None else None,
+        cases=case_comparisons,
+    )
