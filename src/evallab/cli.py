@@ -121,7 +121,7 @@ def info() -> None:
     try:
         ver = pkg_version("evallab")
     except PackageNotFoundError:
-        ver = "0.1.1"
+        ver = "0.1.2"
     typer.echo(f"evallab {ver} — statistical regression gating & judge calibration")
     typer.echo("Commands: run, gate, label, probe-bias, score-judge, calibrate, info")
 
