@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from evallab.datasets.cloud_logging_triage import TRIAGE_TOOL_DECLARATIONS
-from evallab.judges import Judge
+from evallab.judges import Judge, _retry_transient
 from evallab.schemas import EvalCase, EvalRecord, ToolReceipt
 
 DEFAULT_TRIAGE_SYSTEM_INSTRUCTION = (
@@ -277,7 +277,7 @@ class GeminiTargetExecutor:
             if tools:
                 kwargs["tools"] = tools
 
-            resp = client.interactions.create(**kwargs)
+            resp = _retry_transient(lambda kw=kwargs: client.interactions.create(**kw))
             usage = getattr(resp, "usage", None)
             if usage is not None:
                 total_in += int(getattr(usage, "total_input_tokens", 0) or 0)

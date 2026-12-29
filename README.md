@@ -2,6 +2,8 @@
 
 Statistical regression gating, code-enforced execution-receipt vetoes, and LLM-judge calibration for AI systems.
 
+![evallab overview](docs/evallab-overview.png)
+
 Built as a lightweight, zero-SaaS Python library and CLI (`pip install evallab`) so you can:
 1. **Gate prompt/model upgrades statistically (`evallab gate`)** — group-clustered paired bootstrap CIs, exact two-sided McNemar's test, `pass@k` / `pass^k` flakiness, strict-conjunction hard invariants, and execution-receipt vetoes that block ungrounded claims.
 2. **Calibrate LLM judges against human labels (`evallab calibrate`)** — Cohen's κ, confusion matrix (TPR/FPR/FNR), Expected Calibration Error (ECE), Rogan–Gladen bias-corrected pass rate, plus position-bias and verbosity-bias diagnostics.
@@ -55,6 +57,53 @@ from evallab import EvalRecord, GateConfig, calibrate, gate
 report = gate(baseline_records, candidate_records, GateConfig())
 print(report.verdict, report.delta_pass_rate, report.ci_low, report.ci_high)
 ```
+
+## Pytest Plugin
+
+Installing `evallab` automatically registers the `pytest11` plugin (`evallab_gate`, `evallab_calibrate`, `evallab_assert_invariants`, `@pytest.mark.evallab`):
+
+```python
+import pytest
+from evallab import GateConfig
+
+@pytest.mark.evallab
+def test_model_upgrade_gate(evallab_gate):
+    evallab_gate.assert_ship(
+        "runs/baseline.jsonl",
+        "runs/candidate.jsonl",
+        GateConfig(max_latency_increase_ratio=0.25),
+        name="triage_upgrade",
+    )
+```
+
+Run with optional report export and threshold overrides:
+
+```bash
+uv run pytest -m evallab --evallab-report-dir reports/ci --evallab-max-latency-ratio 0.25
+```
+
+## Live Intra-Gemini Benchmark (100-Case Synthetic Cloud Logging Triage)
+
+Observed on Vertex AI (`location="global"`, `thinking_level="low"`, `temperature=0.0`, `store=False`, 2026-12-29) over [cloud_logging_triage_100.jsonl](examples/cloud_logging_triage_100.jsonl) (100 zero-PII cases across 20 incident clusters):
+
+### Regression Gate (`gemini-helium` → `gemini-4-neon`, judged by `gemini-decision-2`)
+
+| Metric | Baseline (`gemini-helium`) | Candidate (`gemini-4-neon`) | Delta / Verdict |
+|---|---:|---:|---|
+| Pass rate (20 clusters, 100 cases) | 98.0% | 96.0% | **-2.0%** (95% cluster CI `[-5.0%, +0.0%]`) |
+| Exact McNemar (`↑ / ↓`) | — | — | `1↑ / 3↓` (`p=0.6250`) |
+| Hard invariant / receipt vetoes | 0 / 0 | 0 / 0 | 100% JSON schema & receipt grounding |
+| Schema / tool-call breakages | — | — | `0 / 2` (`get_metrics` omitted on 2 `c5` cases) |
+| Mean / p95 latency | 6,062ms / 9,390ms | 10,952ms / 14,958ms | **+80.7%** mean latency |
+| **Gate verdict** | — | — | **`HOLD`** (keep baseline) |
+
+### Pairwise Position-Bias Probe (100 A/B vs. B/A Pairs)
+
+| Judge | API Surface | Strict Flips (`A↔B`) | Order-Sensitive Tie Flips | Consistent Winners (`base / cand / tie`) |
+|---|---|---:|---:|---|
+| `gemini-decision-2` | Decisions API (`choice`, 0 out tok) | `0 / 100` (`0.0%`) | `4 / 100` (`4.0%`) | `2 / 1 / 93` |
+| `gemini-helium` | Interactions API (structured JSON) | `0 / 100` (`0.0%`) | `5 / 100` (`5.0%`) | `3 / 5 / 87` |
+| `gemini-4-neon` | Interactions API (structured JSON) | `0 / 100` (`0.0%`) | `3 / 100` (`3.0%`) | `2 / 7 / 88` |
 
 ## Publishing & Vendor-Comparison Policy
 

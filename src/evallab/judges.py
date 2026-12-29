@@ -5,8 +5,29 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
+
+_T = TypeVar("_T")
+
+
+def _retry_transient(fn: Callable[[], _T], *, attempts: int = 4, base_delay: float = 2.0) -> _T:
+    """Retry transient HTTP 429/5xx errors with exponential backoff."""
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            msg = str(exc)
+            transient = any(
+                tok in msg
+                for tok in ("429", "500", "502", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE")
+            )
+            if not transient or attempt == attempts - 1:
+                raise
+            time.sleep(base_delay * (2**attempt))
+    raise RuntimeError("Unreachable retry loop exit")
 
 _JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -207,15 +228,17 @@ class GeminiJudge:
         eval_input = f"Prompt:\n{prompt}\n\nModel Output:\n{output}"
 
         if self.use_decisions_api:
-            resp = client.decisions.create(
-                model=self.model,
-                input=eval_input,
-                questions={
-                    "passes_rubric": {
-                        "type": "noul",
-                        "instructions": f"Does the model output satisfy this rubric? {rubric}",
-                    }
-                },
+            resp = _retry_transient(
+                lambda: client.decisions.create(
+                    model=self.model,
+                    input=eval_input,
+                    questions={
+                        "passes_rubric": {
+                            "type": "noul",
+                            "instructions": f"Does the model output satisfy this rubric? {rubric}",
+                        }
+                    },
+                )
             )
             answers = getattr(resp, "answers", {}) or {}
             ans = answers.get("passes_rubric")
@@ -247,17 +270,19 @@ class GeminiJudge:
         if self.thinking_level:
             gen_cfg["thinking_level"] = self.thinking_level
 
-        interaction = client.interactions.create(
-            model=self.model,
-            system_instruction=instruction,
-            input=f"{eval_input}\n\nRubric:\n{rubric}",
-            generation_config=gen_cfg,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": _JUDGE_RESPONSE_SCHEMA,
-            },
-            store=False,
+        interaction = _retry_transient(
+            lambda: client.interactions.create(
+                model=self.model,
+                system_instruction=instruction,
+                input=f"{eval_input}\n\nRubric:\n{rubric}",
+                generation_config=gen_cfg,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": _JUDGE_RESPONSE_SCHEMA,
+                },
+                store=False,
+            )
         )
         raw = _strip_json_fences(str(getattr(interaction, "output_text", "") or ""))
         if not raw:
@@ -304,20 +329,22 @@ class GeminiJudge:
         )
 
         if self.use_decisions_api:
-            resp = client.decisions.create(
-                model=self.model,
-                input=eval_input,
-                questions={
-                    "winner": {
-                        "type": "choice",
-                        "instructions": "Which response better satisfies the rubric?",
-                        "criteria": {
-                            "A": "Response A better satisfies the rubric.",
-                            "B": "Response B better satisfies the rubric.",
-                            "tie": "Both responses satisfy or fail the rubric equally well.",
-                        },
-                    }
-                },
+            resp = _retry_transient(
+                lambda: client.decisions.create(
+                    model=self.model,
+                    input=eval_input,
+                    questions={
+                        "winner": {
+                            "type": "choice",
+                            "instructions": "Which response better satisfies the rubric?",
+                            "criteria": {
+                                "A": "Response A better satisfies the rubric.",
+                                "B": "Response B better satisfies the rubric.",
+                                "tie": "Both responses satisfy or fail the rubric equally well.",
+                            },
+                        }
+                    },
+                )
             )
             answers = getattr(resp, "answers", {}) or {}
             ans = answers.get("winner")
@@ -348,17 +375,19 @@ class GeminiJudge:
         if self.thinking_level:
             gen_cfg["thinking_level"] = self.thinking_level
 
-        interaction = client.interactions.create(
-            model=self.model,
-            system_instruction=instruction,
-            input=eval_input,
-            generation_config=gen_cfg,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": _PAIRWISE_RESPONSE_SCHEMA,
-            },
-            store=False,
+        interaction = _retry_transient(
+            lambda: client.interactions.create(
+                model=self.model,
+                system_instruction=instruction,
+                input=eval_input,
+                generation_config=gen_cfg,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": _PAIRWISE_RESPONSE_SCHEMA,
+                },
+                store=False,
+            )
         )
         raw = _strip_json_fences(str(getattr(interaction, "output_text", "") or ""))
         if not raw:

@@ -8,13 +8,41 @@ version = "0.1.0"
 description = "Statistical LLM regression gating, execution-receipt vetoes, and LLM-judge bias calibration."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Uri Katsir" }]
+keywords = [
+    "llm",
+    "evaluation",
+    "evals",
+    "regression-testing",
+    "llm-as-a-judge",
+    "calibration",
+    "gemini",
+    "pytest",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "pydantic>=2.8.0",
     "pyyaml>=6.0.1",
     "typer>=0.12.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/UriKatsirPrivate/evallab"
+Repository = "https://github.com/UriKatsirPrivate/evallab"
+Issues = "https://github.com/UriKatsirPrivate/evallab/issues"
 
 [project.optional-dependencies]
 gemini = [
@@ -27,8 +55,21 @@ dev = [
 [project.scripts]
 evallab = "evallab.cli:app"
 
+[project.entry-points."pytest11"]
+evallab = "evallab.pytest_plugin"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/evallab"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/examples",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
