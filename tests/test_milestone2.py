@@ -331,6 +331,89 @@ def test_score_calibration_samples_rescores_empty_output_and_validates() -> None
         score_calibration_samples([empty_out_sample], _BadProbJudge(), suite_cases=cases)
 
 
+def test_suite_takes_precedence_over_tampered_metadata_and_handles_edge_cases(tmp_path: Path) -> None:
+    from evallab._utils import run_ordered_concurrent
+
+    # run_ordered_concurrent preserves legitimate None results
+    assert run_ordered_concurrent([1, 2, 3], lambda x: None if x == 2 else x, max_workers=2) == [
+        1,
+        None,
+        3,
+    ]
+
+    # limit < 1 rejected in run_position_bias_probes
+    rec_a = [EvalRecord(case_id="c1", passed=True, output_text="a")]
+    rec_b = [EvalRecord(case_id="c1", passed=True, output_text="b")]
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        run_position_bias_probes(rec_a, rec_b, MockJudge(), limit=0)
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        run_position_bias_probes(rec_a, rec_b, MockJudge(), limit=-1)
+
+    # Suite prompt & rubric override tampered metadata in probes, scoring, and labeling
+    suite = [EvalCase(case_id="c1", prompt="AUTH_PROMPT", rubric="AUTH_RUBRIC", persona="novice")]
+    tampered_a = [
+        EvalRecord(
+            case_id="c1",
+            passed=True,
+            output_text="ok",
+            metadata={
+                "prompt": "EVIL_PROMPT",
+                "rubric": "EVIL_RUBRIC",
+                "judge_probability": float("nan"),
+            },
+        )
+    ]
+    tampered_b = [
+        EvalRecord(
+            case_id="c1",
+            passed=True,
+            output_text="ok2",
+            metadata={"prompt": "EVIL_PROMPT", "rubric": "EVIL_RUBRIC"},
+        )
+    ]
+
+    seen_probe_args: list[tuple[str, str]] = []
+
+    class _CapturingJudge:
+        model = "cap"
+
+        def score(self, *, prompt: str, output: str, rubric: str) -> JudgeVerdict:
+            seen_probe_args.append((prompt, rubric))
+            return JudgeVerdict(passed=True, probability=0.9, model=self.model)
+
+        def compare(self, *, prompt: str, response_a: str, response_b: str, rubric: str):
+            seen_probe_args.append((prompt, rubric))
+            return MockJudge().compare(
+                prompt=prompt, response_a=response_a, response_b=response_b, rubric=rubric
+            )
+
+    run_position_bias_probes(tampered_a, tampered_b, _CapturingJudge(), suite_cases=suite)
+    assert seen_probe_args and all(p == "AUTH_PROMPT" and r == "AUTH_RUBRIC" for p, r in seen_probe_args)
+
+    seen_probe_args.clear()
+    tampered_sample = CalibrationSample(
+        case_id="c1",
+        human_pass=True,
+        judge_pass=False,
+        metadata={"prompt": "EVIL_PROMPT", "rubric": "EVIL_RUBRIC", "output_text": "out"},
+    )
+    score_calibration_samples([tampered_sample], _CapturingJudge(), suite_cases=suite)
+    assert seen_probe_args == [("AUTH_PROMPT", "AUTH_RUBRIC")]
+
+    # Blinded labeling prefers suite prompt/rubric and safely converts NaN judge_probability to None
+    queue = build_blinded_queue([("src", tampered_a)], suite_cases=suite)
+    assert queue[0].prompt == "AUTH_PROMPT"
+    assert queue[0].rubric == "AUTH_RUBRIC"
+    assert queue[0].persona == "novice"
+    saved = run_blinded_labeling(
+        queue,
+        tmp_path / "nan_prob.jsonl",
+        input_fn=lambda _p: "p",
+        output_fn=lambda _s: None,
+    )
+    assert saved[0].judge_probability is None
+
+
 def test_cli_milestone2_end_to_end_offline(
     cli_runner: CliRunner, examples_dir: Path, tmp_path: Path
 ) -> None:

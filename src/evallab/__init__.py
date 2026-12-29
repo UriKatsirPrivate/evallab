@@ -11,7 +11,12 @@ from evallab.judges import (
     PairwiseJudge,
     PairwiseVerdict,
 )
-from evallab.labeling import BlindedItem, build_blinded_queue, run_blinded_labeling
+from evallab.labeling import (
+    BlindedItem,
+    build_blinded_queue,
+    load_labeled_keys,
+    run_blinded_labeling,
+)
 from evallab.probes import ProbeSummary, run_position_bias_probes, score_calibration_samples
 from evallab.runner import (
     ExecutionResult,
@@ -24,6 +29,7 @@ from evallab.schemas import (
     CalibrationConfig,
     CalibrationReport,
     CalibrationSample,
+    CaseComparison,
     EvalCase,
     EvalRecord,
     GateConfig,
@@ -41,6 +47,7 @@ __all__ = [
     "CalibrationConfig",
     "CalibrationReport",
     "CalibrationSample",
+    "CaseComparison",
     "EvalCase",
     "EvalRecord",
     "ExecutionResult",
@@ -66,6 +73,7 @@ __all__ = [
     "calibrate",
     "evaluate_record",
     "gate",
+    "load_labeled_keys",
     "run_blinded_labeling",
     "run_position_bias_probes",
     "run_suite",

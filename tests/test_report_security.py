@@ -79,6 +79,23 @@ def test_markdown_reports_escape_table_image_and_ansi_injections() -> None:
     assert "&lt;img" in cal_md
     assert "\x1b" not in cal_md
 
+    # Reasons in Markdown reports are also escaped against HTML/ANSI injection
+    rep_gate = gate(
+        [EvalRecord(case_id="c1", passed=True)],
+        [EvalRecord(case_id="c1", passed=True)],
+    ).model_copy(update={"reasons": ["Bad <script>x</script>\x1b[31m | col"]})
+    md_reasons = render_gate_markdown(rep_gate)
+    assert "<script>" not in md_reasons
+    assert "\x1b" not in md_reasons
+    assert "\\|" in md_reasons
+
+    rep_cal = calibrate(
+        [CalibrationSample(case_id="c1", human_pass=True, judge_pass=True)]
+    ).model_copy(update={"reasons": ["Bad <img src=x>\x1b[31m"]})
+    cal_md_reasons = render_calibration_markdown(rep_cal)
+    assert "<img" not in cal_md_reasons
+    assert "\x1b" not in cal_md_reasons
+
 
 def test_yaml_loader_rejects_unsafe_python_tags_alias_bombs_and_non_mappings(tmp_path: Path) -> None:
     bad_yaml = tmp_path / "bad.yaml"
@@ -112,6 +129,14 @@ def test_io_loaders_and_writer_edge_cases(tmp_path: Path) -> None:
     malformed.write_text('{"case_id":"c1","passed":true}\n\n{not-json\n', encoding="utf-8")
     with pytest.raises(ValueError, match=":3:"):
         load_jsonl(malformed, EvalRecord)
+
+    bad_utf8 = tmp_path / "bad_utf8.jsonl"
+    bad_utf8.write_bytes(b'{"case_id":"c1","passed":true}\n\xff\xfe\n')
+    with pytest.raises(ValueError, match=r"Invalid UTF-8.*:2:"):
+        load_jsonl(bad_utf8, EvalRecord)
+
+    with pytest.raises(FileNotFoundError, match="directory"):
+        load_jsonl(tmp_path, EvalRecord)
 
     with_blanks = tmp_path / "blanks.jsonl"
     with_blanks.write_text('\n{"case_id":"c1","passed":true}\n   \n{"case_id":"c2","passed":false}\n', encoding="utf-8")

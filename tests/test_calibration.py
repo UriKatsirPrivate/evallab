@@ -36,6 +36,12 @@ def test_rogan_gladen_uncalibratable_and_clamping() -> None:
 
 def test_expected_calibration_error_edges_and_exact_value() -> None:
     assert expected_calibration_error([]) is None
+    with pytest.raises(ValueError, match="n_bins"):
+        expected_calibration_error([(0.5, True)], n_bins=0)
+    with pytest.raises(ValueError, match="finite"):
+        expected_calibration_error([(float("nan"), True)])
+    with pytest.raises(ValueError, match="finite"):
+        expected_calibration_error([(float("inf"), True)])
     # Boundary 0.0 and 1.0 land in valid bins without IndexError
     assert expected_calibration_error([(0.0, False), (1.0, True)], n_bins=10) == pytest.approx(0.0)
     # Exact calculation: bin 8 has (0.85, True) and (0.85, False) -> avg_conf=0.85, avg_acc=0.5 -> |0.5-0.85|=0.35

@@ -8,8 +8,8 @@ import pytest
 from pydantic import ValidationError
 
 from evallab import CalibrationSample, EvalRecord, GateConfig, PairwiseFlipSample, ToolReceipt
-from evallab.io import write_jsonl
-from evallab.pytest_plugin import EvalLabCalibrateHelper, EvalLabGateHelper, _safe_child_path
+from evallab.io import safe_child_path, write_jsonl
+from evallab.pytest_plugin import EvalLabCalibrateHelper, EvalLabGateHelper
 
 
 @pytest.mark.evallab
@@ -98,9 +98,9 @@ def test_pytest_plugin_validates_overrides_sanitizes_ansi_and_blocks_traversal(
     with pytest.raises(ValidationError):
         bad_delta_helper._effective_config(None)
 
-    # Path traversal blocked by _safe_child_path
+    # Path traversal blocked by safe_child_path
     with pytest.raises(ValueError, match="Refusing to write outside"):
-        _safe_child_path(tmp_path, "../../escape.html")
+        safe_child_path(tmp_path, "../../escape.html")
 
     # ANSI sequences stripped in recorded summaries and invariant failure messages
     recorder: list[str] = []

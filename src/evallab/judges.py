@@ -54,9 +54,15 @@ def _wrap_untrusted(tag: str, text: str) -> str:
     return f"<{tag}>\n{safe_body}\n</{tag}>"
 
 
+_DELIMITER_TAG_RE = re.compile(
+    r"<(/?)\s*(rubric|user_prompt|candidate_output|response_a|response_b)\b([^>]*)>",
+    re.IGNORECASE,
+)
+
+
 def _wrap_rubric(rubric: str) -> str:
-    """Wrap trusted rubric text in <rubric> tags while neutralizing embedded </rubric> tags."""
-    safe_body = re.sub(r"</\s*rubric\s*>", "&lt;/rubric&gt;", rubric, flags=re.IGNORECASE)
+    """Wrap trusted rubric text in <rubric> tags while neutralizing embedded delimiter tags."""
+    safe_body = _DELIMITER_TAG_RE.sub(r"&lt;\1\2\3&gt;", rubric)
     return f"<rubric>\n{safe_body}\n</rubric>"
 
 
@@ -446,7 +452,7 @@ class GeminiJudge:
         if data is None:
             return PairwiseVerdict(
                 winner="tie",
-                confidence=0.0,
+                confidence=None,
                 reason=err or "Pairwise judge failed (fallback to tie).",
                 model=self.model,
             )

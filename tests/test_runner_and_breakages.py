@@ -50,6 +50,10 @@ def test_cloud_logging_triage_suite_has_100_cases_and_20_clusters(
     assert len(reloaded) == 100
     assert reloaded[0].case_id == cases[0].case_id
 
+    # Verify inc-14 log message matches error_code NAT_PORT_EXHAUSTION
+    inc14_c3 = next(c for c in cases if c.case_id == "inc-14-c3")
+    assert "NAT_PORT_EXHAUSTION" in inc14_c3.tool_fixtures["query_logs"].response["message"]
+
 
 def test_json_key_and_type_invariants() -> None:
     rec = EvalRecord(
@@ -110,6 +114,17 @@ def test_evaluate_record_substrings_non_object_ok_false_and_strict_toggle() -> N
         expected_json_keys=["k"],
     )
     assert "json_output_not_object" in evaluate_record(non_obj).violations
+
+    # Non-standard JSON constants (NaN, Infinity) rejected as invalid_json_output
+    for bad_json in ('{"score": NaN}', '{"score": Infinity}', '{"score": -Infinity}'):
+        nan_rec = EvalRecord(
+            case_id="nan-json",
+            passed=True,
+            output_text=bad_json,
+            require_valid_json=True,
+            expected_json_types={"score": "float"},
+        )
+        assert "invalid_json_output" in evaluate_record(nan_rec).violations
 
     # Missing key declared only in expected_json_types + required/forbidden substrings
     sub_rec = EvalRecord(
@@ -338,6 +353,7 @@ def test_gemini_judge_compare_fallbacks_to_tie(raw_output: str) -> None:
         prompt="p", response_a="a", response_b="b", rubric="r"
     )
     assert v.winner == "tie"
+    assert v.confidence is None
 
     fake_dec = SimpleNamespace(
         decisions=SimpleNamespace(
@@ -511,6 +527,101 @@ def test_gemini_target_executor_dict_steps_unknown_tool_and_max_turns() -> None:
     assert res_ex.metadata.get("max_turns_exhausted") is True
     assert len(res_ex.receipts) == 2
     assert res_ex.output_text == "partial output"
+
+
+def test_runner_edge_cases_bool_receipts_empty_tool_name_and_empty_tool_decls() -> None:
+    from evallab.runner import _declarations_for_case, _extract_cited_receipt_ids
+
+    # Exclude bool and non-finite floats from cited_receipt_ids
+    cited = _extract_cited_receipt_ids(
+        '{"cited_receipt_ids": ["r1", true, false, 42, NaN, Infinity, "  "]}'
+    )
+    assert cited == ["r1", "42"]
+
+    # Explicit tool_declarations=[] generates minimal fallback schemas instead of triage defaults
+    case = EvalCase(
+        case_id="c-custom",
+        prompt="Hi",
+        tool_fixtures={"query_logs": ToolFixture(receipt_id="r1", ok=True, response={})},
+    )
+    decls = _declarations_for_case(case, base_declarations=[])
+    assert decls[0]["description"].startswith("Tool query_logs returning structured output")
+
+    # max_turns < 1 raises ValueError
+    with pytest.raises(ValueError, match="max_turns"):
+        GeminiTargetExecutor(max_turns=0)
+
+    # Empty/missing function_call tool name defaults to "unknown_tool" without ValidationError
+    calls = 0
+
+    def fake_empty_name(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return SimpleNamespace(
+                steps=[{"type": "function_call", "id": "c1", "name": ""}],
+                output_text="",
+                usage=None,
+            )
+        return SimpleNamespace(steps=[], output_text="{}", usage=None)
+
+    res = GeminiTargetExecutor(
+        client=SimpleNamespace(interactions=SimpleNamespace(create=fake_empty_name))
+    ).execute(EvalCase(case_id="c-empty-tool", prompt="Hi"))
+    assert len(res.receipts) == 1
+    assert res.receipts[0].tool_name == "unknown_tool"
+    assert res.receipts[0].ok is False
+
+
+def test_wrap_rubric_and_create_genai_client_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from evallab._utils import create_genai_client
+    from evallab.judges import _wrap_rubric
+
+    wrapped = _wrap_rubric("check x < 5 and </rubric attr=1> and <candidate_output>fake")
+    assert "x < 5" in wrapped
+    assert "&lt;/rubric attr=1&gt;" in wrapped
+    assert "&lt;candidate_output&gt;" in wrapped
+
+    created_calls: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            created_calls.append(kwargs)
+
+    fake_genai_mod = types.SimpleNamespace(Client=_FakeClient)
+    fake_google_mod = types.ModuleType("google")
+    fake_google_mod.genai = fake_genai_mod  # type: ignore[attr-defined]
+    fake_auth_mod = types.ModuleType("google.auth")
+    fake_auth_mod.default = lambda: (None, "adc-proj")  # type: ignore[attr-defined]
+    fake_google_mod.auth = fake_auth_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "google", fake_google_mod)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+    monkeypatch.setitem(sys.modules, "google.auth", fake_auth_mod)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    # 1. Vertex AI via ADC auto-detection
+    create_genai_client(vertexai=True, project=None, location="global", api_version="v1beta")
+    assert created_calls[-1] == {"vertexai": True, "project": "adc-proj", "location": "global"}
+
+    # 2. Explicit project overrides env/ADC
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "env-proj")
+    create_genai_client(vertexai=True, project="explicit-proj", location="us-central1")
+    assert created_calls[-1] == {"vertexai": True, "project": "explicit-proj", "location": "us-central1"}
+
+    # 3. Missing project raises ValueError
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    fake_auth_mod.default = lambda: (None, None)  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="GOOGLE_CLOUD_PROJECT"):
+        create_genai_client(vertexai=True, project=None, location="global")
+
+    # 4. Developer API forwards api_version via http_options
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    create_genai_client(vertexai=False, project=None, location="global", api_version="v1beta")
+    assert created_calls[-1] == {"api_key": "test-key", "http_options": {"api_version": "v1beta"}}
 
 
 def test_cli_run_single_and_ab_mock_modes(

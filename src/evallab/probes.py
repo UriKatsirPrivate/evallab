@@ -95,6 +95,8 @@ def run_position_bias_probes(
     """
     if max_workers < 1:
         raise ValueError("max_workers must be >= 1")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be >= 1")
 
     case_map = {c.case_id: c for c in (suite_cases or [])}
     map_a = _index_unique_records(records_a, "records_a")
@@ -111,14 +113,16 @@ def run_position_bias_probes(
         rb = map_b[key]
         sc = case_map.get(ra.case_id)
         prompt = str(
-            ra.metadata.get("prompt")
+            (sc.prompt if sc and sc.prompt else None)
+            or ra.metadata.get("prompt")
             or rb.metadata.get("prompt")
-            or (sc.prompt if sc else f"Evaluate triage output for {ra.case_id}.")
+            or f"Evaluate triage output for {ra.case_id}."
         )
         rubric = str(
-            ra.metadata.get("rubric")
+            (sc.rubric if sc and sc.rubric else None)
+            or ra.metadata.get("rubric")
             or rb.metadata.get("rubric")
-            or (sc.rubric if sc else "Accuracy, grounding, and completeness of the response.")
+            or "Accuracy, grounding, and completeness of the response."
         )
         label_id = ra.case_id if ra.run_index == 0 else f"{ra.case_id}#r{ra.run_index}"
         jobs.append((label_id, prompt, rubric, ra.output_text, rb.output_text))
@@ -164,8 +168,8 @@ def score_calibration_samples(
 
     def _score_one(sample: CalibrationSample) -> CalibrationSample:
         sc = case_map.get(sample.case_id)
-        prompt = str(sample.metadata.get("prompt") or (sc.prompt if sc else ""))
-        rubric = str(sample.metadata.get("rubric") or (sc.rubric if sc else ""))
+        prompt = str((sc.prompt if sc and sc.prompt else None) or sample.metadata.get("prompt") or "")
+        rubric = str((sc.rubric if sc and sc.rubric else None) or sample.metadata.get("rubric") or "")
         raw_output = sample.metadata.get("output_text")
         if "output_text" not in sample.metadata or raw_output is None:
             raise ValueError(

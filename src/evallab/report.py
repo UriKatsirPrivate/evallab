@@ -102,7 +102,7 @@ def render_gate_markdown(report: GateReport) -> str:
         "",
         "## Reasons",
     ]
-    lines.extend(f"- {r}" for r in report.reasons)
+    lines.extend(f"- {_md(r)}" for r in report.reasons)
     if report.schema_breakages:
         lines.extend(
             [
@@ -267,7 +267,7 @@ def render_calibration_markdown(report: CalibrationReport) -> str:
         "",
         "## Verdict Reasons",
     ]
-    lines.extend(f"- {r}" for r in report.reasons)
+    lines.extend(f"- {_md(r)}" for r in report.reasons)
     return "\n".join(lines) + "\n"
 
 

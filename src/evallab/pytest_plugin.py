@@ -43,9 +43,6 @@ from evallab.schemas import (
 _TModel = TypeVar("_TModel", bound=BaseModel)
 _RECORDER_KEY = pytest.StashKey[list[str]]()
 
-_safe_slug = safe_slug
-_safe_child_path = safe_child_path
-
 
 class InvariantAsserter(Protocol):
     """Callable returned by the ``evallab_assert_invariants`` pytest fixture."""

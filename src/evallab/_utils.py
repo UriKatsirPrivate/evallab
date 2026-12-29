@@ -7,10 +7,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import re
 import threading
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
+_UNSET = object()
 
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -60,7 +61,7 @@ def run_ordered_concurrent(
                 on_progress(idx, total, res)
         return results
 
-    ordered: list[_R | None] = [None] * total
+    ordered: list[Any] = [_UNSET] * total
     completed = 0
     progress_lock = threading.Lock()
 
@@ -77,7 +78,7 @@ def run_ordered_concurrent(
                     completed += 1
                     on_progress(completed, total, res)
 
-    return [r for r in ordered if r is not None]
+    return cast(list[_R], ordered)
 
 
 def create_genai_client(
@@ -88,7 +89,10 @@ def create_genai_client(
     api_version: str | None = None,
     caller: str = "evallab",
 ) -> Any:
-    """Lazily instantiate a google.genai.Client for Vertex AI ADC or Gemini Developer API."""
+    """Lazily instantiate a google.genai.Client for Vertex AI ADC or Gemini Developer API.
+
+    Note: ``api_version`` is applied only when ``vertexai=False`` (Developer API).
+    """
     try:
         from google import genai
     except ImportError as exc:

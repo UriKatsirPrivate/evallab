@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 from typing import Any
@@ -14,8 +15,6 @@ from evallab._utils import sanitize_terminal_text
 from evallab.invariants import evaluate_record
 from evallab.io import load_jsonl
 from evallab.schemas import CalibrationSample, EvalCase, EvalRecord
-
-_sanitize_terminal_text = sanitize_terminal_text
 
 
 @dataclass(frozen=True)
@@ -58,10 +57,20 @@ def build_blinded_queue(
             if sample_key in skip:
                 continue
             suite_case = case_map.get(rec.case_id)
-            prompt = str(rec.metadata.get("prompt") or (suite_case.prompt if suite_case else ""))
-            rubric = str(rec.metadata.get("rubric") or (suite_case.rubric if suite_case else ""))
+            prompt = str(
+                (suite_case.prompt if suite_case and suite_case.prompt else None)
+                or rec.metadata.get("prompt")
+                or ""
+            )
+            rubric = str(
+                (suite_case.rubric if suite_case and suite_case.rubric else None)
+                or rec.metadata.get("rubric")
+                or ""
+            )
             persona = str(
-                rec.metadata.get("persona") or (suite_case.persona if suite_case else "unknown")
+                (suite_case.persona if suite_case else None)
+                or rec.metadata.get("persona")
+                or "unknown"
             )
             inv = evaluate_record(rec)
             items.append(
@@ -122,7 +131,11 @@ def _to_calibration_sample(item: BlindedItem, *, human_pass: bool) -> Calibratio
     rec = item.record
     judge_model = str(rec.metadata.get("judge_model") or "unjudged")
     raw_prob = rec.metadata.get("judge_probability")
-    judge_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool) else None
+    judge_prob: float | None = None
+    if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool):
+        parsed_prob = float(raw_prob)
+        if math.isfinite(parsed_prob) and 0.0 <= parsed_prob <= 1.0:
+            judge_prob = parsed_prob
     tokens = rec.output_tokens
     if tokens is None and rec.output_text:
         tokens = max(1, len(rec.output_text) // 4)

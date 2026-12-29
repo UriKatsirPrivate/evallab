@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from evallab import CalibrationSample, EvalRecord, PairwiseFlipSample
-from evallab.cli import app
+from evallab import CalibrationSample, CaseComparison, EvalRecord, PairwiseFlipSample, load_labeled_keys
+from evallab.cli import _build_judge, app
 from evallab.io import load_jsonl, write_jsonl
 
 
@@ -279,3 +279,24 @@ def test_cli_catches_and_redacts_unexpected_provider_errors(
     assert "secret_abc_123" not in combined
     assert "oauth_tok_999" not in combined
     assert "[REDACTED]" in combined
+
+
+def test_cli_catches_report_write_errors_and_strips_judge_whitespace(
+    cli_runner: CliRunner, tmp_path: Path
+) -> None:
+    assert CaseComparison is not None
+    assert callable(load_labeled_keys)
+
+    judge = _build_judge("  gemini-helium  ", vertexai=True, project=None, location="global")
+    assert judge is not None and judge.model == "gemini-helium"
+
+    # Passing a directory path to --html triggers IsADirectoryError inside _emit_report -> exit 2
+    base_p = write_jsonl(tmp_path / "b.jsonl", [EvalRecord(case_id="c1", passed=True)])
+    cand_p = write_jsonl(tmp_path / "c.jsonl", [EvalRecord(case_id="c1", passed=True)])
+    dir_as_file = tmp_path / "existing_dir"
+    dir_as_file.mkdir()
+    res = cli_runner.invoke(
+        app, ["gate", str(base_p), str(cand_p), "--html", str(dir_as_file)]
+    )
+    assert res.exit_code == 2
+    assert "Error:" in (res.stdout + (res.stderr or ""))

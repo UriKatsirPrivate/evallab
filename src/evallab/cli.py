@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 import re
@@ -57,9 +58,18 @@ app = typer.Typer(
 )
 
 _JUDGE_BACKENDS = "gemini-decision-2, gemini-helium, gemini-4-neon, mock, mock-biased"
-_RUN_JUDGE_HELP = f"Judge backend: none, off, {_JUDGE_BACKENDS}."
-_PAIRWISE_JUDGE_HELP = f"Pairwise judge backend: {_JUDGE_BACKENDS}."
-_SCORE_JUDGE_HELP = f"Judge backend: {_JUDGE_BACKENDS}."
+_RUN_JUDGE_HELP = (
+    f"Judge backend: none, off, {_JUDGE_BACKENDS} "
+    "(other values are passed as Interactions API model IDs)."
+)
+_PAIRWISE_JUDGE_HELP = (
+    f"Pairwise judge backend: {_JUDGE_BACKENDS} "
+    "(other values are passed as Interactions API model IDs)."
+)
+_SCORE_JUDGE_HELP = (
+    f"Judge backend: {_JUDGE_BACKENDS} "
+    "(other values are passed as Interactions API model IDs)."
+)
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -115,6 +125,17 @@ def _fail_cli(exc: Exception) -> None:
     raise typer.Exit(code=2) from exc
 
 
+@contextmanager
+def _cli_errors() -> Iterator[None]:
+    """Catch unexpected CLI/provider/I/O errors and emit sanitized exit-2 diagnostics."""
+    try:
+        yield
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
+
+
 def _safe_model_output_path(base_dir: Path, model: str) -> Path:
     """Derive a safe JSONL filename inside base_dir without allowing path traversal."""
     slug = safe_slug(model, fallback="model")
@@ -162,7 +183,8 @@ def _build_judge(
     project: str | None,
     location: str,
 ) -> GeminiJudge | MockJudge | None:
-    normalized = judge_name.strip().lower()
+    cleaned = judge_name.strip()
+    normalized = cleaned.lower()
     if normalized in ("", "none", "off"):
         return None
     if normalized == "mock":
@@ -178,7 +200,7 @@ def _build_judge(
             location=location,
         )
     return GeminiJudge(
-        model=judge_name,
+        model=cleaned,
         use_decisions_api=False,
         vertexai=vertexai,
         project=project,
@@ -243,7 +265,7 @@ def run(
 ) -> None:
     """Execute an EvalCase suite against Gemini (or mock) and emit EvalRecord JSONL."""
     ab_mode = candidate_model is not None or candidate_system_prompt is not None
-    try:
+    with _cli_errors():
         if ab_mode and out is not None:
             raise ValueError(
                 "--out is only valid in single-target mode; use --out-dir in A/B mode."
@@ -332,20 +354,16 @@ def run(
 
         gate_cfg = load_yaml_config(gate_config, GateConfig) if gate_config else GateConfig()
         report = run_gate(base_records, cand_records, gate_cfg)
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _fail_cli(exc)
 
-    _emit_report(
-        render_gate_markdown(report),
-        render_gate_html,
-        report,
-        html_out=html_out,
-        md_out=md_out,
-        json_out=json_out,
-        passed=report.verdict == "SHIP",
-    )
+        _emit_report(
+            render_gate_markdown(report),
+            render_gate_html,
+            report,
+            html_out=html_out,
+            md_out=md_out,
+            json_out=json_out,
+            passed=report.verdict == "SHIP",
+        )
 
 
 @app.command()
@@ -374,7 +392,7 @@ def label(
     ),
 ) -> None:
     """Fast blinded terminal labeling CLI writing human CalibrationSample JSONL."""
-    try:
+    with _cli_errors():
         records_by_source = [(str(p.resolve()), load_jsonl(p, EvalRecord)) for p in inputs]
         suite_cases = load_jsonl(suite, EvalCase) if suite is not None else None
         already = load_labeled_keys(out) if resume else set()
@@ -385,21 +403,17 @@ def label(
             already_labeled_keys=already,
             limit=limit,
         )
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _fail_cli(exc)
 
-    if not queue:
-        typer.echo(f"No unlabeled items remaining (already labeled: {len(already)}).")
-        return
+        if not queue:
+            typer.echo(f"No unlabeled items remaining (already labeled: {len(already)}).")
+            return
 
-    typer.echo(
-        f"Starting blinded review: {len(queue)} item(s) queued "
-        f"(skipped {len(already)} already labeled; writing to {out.resolve()})."
-    )
-    labeled = run_blinded_labeling(queue, out, show_invariants=show_invariants)
-    typer.echo(f"Completed session: recorded {len(labeled)} label(s) -> {out.resolve()}")
+        typer.echo(
+            f"Starting blinded review: {len(queue)} item(s) queued "
+            f"(skipped {len(already)} already labeled; writing to {out.resolve()})."
+        )
+        labeled = run_blinded_labeling(queue, out, show_invariants=show_invariants)
+        typer.echo(f"Completed session: recorded {len(labeled)} label(s) -> {out.resolve()}")
 
 
 @app.command("probe-bias")
@@ -426,7 +440,7 @@ def probe_bias(
     location: str = typer.Option("global", "--location", help="Vertex AI location."),
 ) -> None:
     """Run automated A/B vs. B/A order-swap probes to measure judge position bias."""
-    try:
+    with _cli_errors():
         base_records = load_jsonl(baseline, EvalRecord)
         cand_records = load_jsonl(candidate, EvalRecord)
         suite_cases = load_jsonl(suite, EvalCase) if suite is not None else None
@@ -452,19 +466,15 @@ def probe_bias(
             on_progress=None if quiet else _on_prog,
         )
         written = write_jsonl(out, summary.samples)
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _fail_cli(exc)
 
-    safe_model = sanitize_terminal_text(judge_impl.model)
-    typer.echo(
-        f"# evallab Position-Bias Probe — `{safe_model}`\n\n"
-        f"- **Probes:** {summary.probe_count}\n"
-        f"- **Flips / Flip Rate:** {summary.flip_count} / {summary.flip_rate:.1%} "
-        f"(primacy={summary.primacy_flips}, recency={summary.recency_flips}, ties={summary.tie_pairs})\n"
-        f"- **Output:** `{written}`"
-    )
+        safe_model = sanitize_terminal_text(judge_impl.model)
+        typer.echo(
+            f"# evallab Position-Bias Probe — `{safe_model}`\n\n"
+            f"- **Probes:** {summary.probe_count}\n"
+            f"- **Flips / Flip Rate:** {summary.flip_count} / {summary.flip_rate:.1%} "
+            f"(primacy={summary.primacy_flips}, recency={summary.recency_flips}, ties={summary.tie_pairs})\n"
+            f"- **Output:** `{written}`"
+        )
 
 
 @app.command("score-judge")
@@ -509,7 +519,7 @@ def score_judge(
     location: str = typer.Option("global", "--location", help="Vertex AI location."),
 ) -> None:
     """Re-score one human-labeled set with any Gemini judge for multi-judge calibration."""
-    try:
+    with _cli_errors():
         if not run_cal and any(opt is not None for opt in (flips, config, html_out, md_out, json_out)):
             raise ValueError(
                 "--flips, --config, --html, --md, and --json require --calibrate."
@@ -547,20 +557,16 @@ def score_judge(
         flip_samples = load_jsonl(flips, PairwiseFlipSample) if flips else None
         cal_cfg = load_yaml_config(config, CalibrationConfig) if config else CalibrationConfig()
         report = run_calibrate(scored, pairwise_flips=flip_samples, config=cal_cfg)
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _fail_cli(exc)
 
-    _emit_report(
-        render_calibration_markdown(report),
-        render_calibration_html,
-        report,
-        html_out=html_out,
-        md_out=md_out,
-        json_out=json_out,
-        passed=report.calibrated,
-    )
+        _emit_report(
+            render_calibration_markdown(report),
+            render_calibration_html,
+            report,
+            html_out=html_out,
+            md_out=md_out,
+            json_out=json_out,
+            passed=report.calibrated,
+        )
 
 
 @app.command()
@@ -573,25 +579,21 @@ def gate(
     json_out: Path | None = typer.Option(None, "--json", help="Write JSON report."),
 ) -> None:
     """Compare baseline vs. candidate runs and exit 0 (SHIP) or 1 (HOLD)."""
-    try:
+    with _cli_errors():
         base_records = load_jsonl(baseline, EvalRecord)
         cand_records = load_jsonl(candidate, EvalRecord)
         gate_cfg = load_yaml_config(config, GateConfig) if config else GateConfig()
         report = run_gate(base_records, cand_records, gate_cfg)
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _fail_cli(exc)
 
-    _emit_report(
-        render_gate_markdown(report),
-        render_gate_html,
-        report,
-        html_out=html_out,
-        md_out=md_out,
-        json_out=json_out,
-        passed=report.verdict == "SHIP",
-    )
+        _emit_report(
+            render_gate_markdown(report),
+            render_gate_html,
+            report,
+            html_out=html_out,
+            md_out=md_out,
+            json_out=json_out,
+            passed=report.verdict == "SHIP",
+        )
 
 
 @app.command()
@@ -608,22 +610,18 @@ def calibrate(
     json_out: Path | None = typer.Option(None, "--json", help="Write JSON report."),
 ) -> None:
     """Audit an LLM judge against human labels and exit 0 (CALIBRATED) or 1 (UNCALIBRATED)."""
-    try:
+    with _cli_errors():
         samples = load_jsonl(labels, CalibrationSample)
         flip_samples = load_jsonl(flips, PairwiseFlipSample) if flips else None
         cal_cfg = load_yaml_config(config, CalibrationConfig) if config else CalibrationConfig()
         report = run_calibrate(samples, pairwise_flips=flip_samples, config=cal_cfg)
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        raise
-    except Exception as exc:
-        _fail_cli(exc)
 
-    _emit_report(
-        render_calibration_markdown(report),
-        render_calibration_html,
-        report,
-        html_out=html_out,
-        md_out=md_out,
-        json_out=json_out,
-        passed=report.calibrated,
-    )
+        _emit_report(
+            render_calibration_markdown(report),
+            render_calibration_html,
+            report,
+            html_out=html_out,
+            md_out=md_out,
+            json_out=json_out,
+            passed=report.calibrated,
+        )

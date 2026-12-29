@@ -20,6 +20,10 @@ def is_schema_violation(violation: str) -> bool:
     return violation.startswith(SCHEMA_VIOLATION_PREFIXES)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
 def _matches_json_type(value: Any, expected: str) -> bool:
     if expected == "str":
         return isinstance(value, str)
@@ -56,7 +60,7 @@ def evaluate_record(
 
     if record.has_schema_contract:
         try:
-            parsed = json.loads(record.output_text)
+            parsed = json.loads(record.output_text, parse_constant=_reject_json_constant)
         except (ValueError, TypeError):
             violations.append("invalid_json_output")
         else:

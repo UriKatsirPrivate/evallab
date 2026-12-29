@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from evallab.schemas import (
     CalibrationConfig,
     CalibrationReport,
@@ -47,12 +49,20 @@ def expected_calibration_error(
     *,
     n_bins: int = 10,
 ) -> float | None:
-    """Compute Expected Calibration Error (ECE) over equal-width probability bins."""
+    """Compute Expected Calibration Error (ECE) over equal-width probability bins.
+
+    Finite probabilities outside ``[0.0, 1.0]`` are clamped to the edge bins;
+    non-finite probabilities or ``n_bins < 1`` raise ``ValueError``.
+    """
+    if n_bins < 1:
+        raise ValueError("n_bins must be >= 1")
     if not probs_and_labels:
         return None
     n = len(probs_and_labels)
     bins: list[list[tuple[float, bool]]] = [[] for _ in range(n_bins)]
     for prob, label in probs_and_labels:
+        if not math.isfinite(prob):
+            raise ValueError(f"Probability must be finite, got {prob!r}")
         idx = min(n_bins - 1, max(0, int(prob * n_bins)))
         bins[idx].append((prob, label))
 

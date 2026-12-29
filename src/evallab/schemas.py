@@ -196,11 +196,17 @@ class CalibrationSample(BaseModel):
 
 
 class PairwiseFlipSample(BaseModel):
-    """Optional A/B vs. B/A presentation-order probe for position-bias measurement."""
+    """Optional A/B vs. B/A presentation-order probe for position-bias measurement.
+
+    ``winner_ba`` must already be inverted back into the original (A, B) candidate
+    identities rather than the raw slot letter returned by the swapped (B, A) call.
+    """
 
     case_id: str = Field(min_length=1)
     winner_ab: Literal["A", "B", "tie"]
-    winner_ba: Literal["A", "B", "tie"]
+    winner_ba: Literal["A", "B", "tie"] = Field(
+        description="Winner under swapped (B, A) presentation, mapped back to original A/B candidate IDs."
+    )
 
     @property
     def is_flip(self) -> bool:

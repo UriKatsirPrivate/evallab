@@ -87,7 +87,7 @@ def load_jsonl(
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Input file not found: {resolved}") from exc
     except IsADirectoryError as exc:
-        raise FileNotFoundError(f"Input file not found: {resolved}") from exc
+        raise FileNotFoundError(f"JSONL file is a directory, not a file: {resolved}") from exc
 
     items: list[T] = []
     bytes_read = 0
@@ -105,7 +105,10 @@ def load_jsonl(
                 raise ValueError(
                     f"JSONL file '{resolved.name}' exceeds size limit ({max_bytes} bytes)."
                 )
-            line = raw_bytes.decode("utf-8").strip()
+            try:
+                line = raw_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Invalid UTF-8 at {resolved}:{line_no}: {exc}") from exc
             if not line:
                 continue
             try:

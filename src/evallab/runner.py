@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
+import math
 import threading
 import time
 from typing import Any, Protocol
@@ -42,7 +43,15 @@ def _extract_cited_receipt_ids(output_text: str) -> list[str]:
     raw_ids = parsed.get("cited_receipt_ids")
     if not isinstance(raw_ids, list):
         return []
-    return [str(x) for x in raw_ids if isinstance(x, (str, int, float)) and str(x).strip()]
+    return [
+        str(x)
+        for x in raw_ids
+        if (
+            isinstance(x, str)
+            or (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x))
+        )
+        and str(x).strip()
+    ]
 
 
 def _declarations_for_case(
@@ -51,7 +60,8 @@ def _declarations_for_case(
 ) -> list[dict[str, Any]]:
     if not case.tool_fixtures:
         return []
-    known = {d["name"]: d for d in (base_declarations or TRIAGE_TOOL_DECLARATIONS)}
+    effective_decls = TRIAGE_TOOL_DECLARATIONS if base_declarations is None else base_declarations
+    known = {d["name"]: d for d in effective_decls}
     decls: list[dict[str, Any]] = []
     for name in case.tool_fixtures:
         if name in known:
@@ -175,7 +185,13 @@ class MockTargetExecutor:
 
 
 class GeminiTargetExecutor:
-    """Live Gemini Interactions API runner (`store=False`) with deterministic tool sandbox."""
+    """Live Gemini Interactions API runner (`store=False`) with deterministic tool sandbox.
+
+    Defaults to the built-in Cloud Logging triage system instruction and tool declarations.
+    Callers evaluating other domains should pass explicit ``system_instruction`` and
+    ``tool_declarations`` (use ``tool_declarations=[]`` to auto-generate minimal schemas
+    from each case's ``tool_fixtures``).
+    """
 
     def __init__(
         self,
@@ -195,6 +211,8 @@ class GeminiTargetExecutor:
         tool_declarations: list[dict[str, Any]] | None = None,
         client: Any | None = None,
     ) -> None:
+        if max_turns < 1:
+            raise ValueError("max_turns must be >= 1")
         self.model_name = model
         self.system_instruction = system_instruction
         self.vertexai = vertexai
@@ -278,7 +296,8 @@ class GeminiTargetExecutor:
                 break
 
             for fc_idx, fc in enumerate(fc_steps):
-                tool_name = str(_step_field(fc, "name") or "")
+                raw_tool_name = str(_step_field(fc, "name") or "").strip()
+                tool_name = raw_tool_name or "unknown_tool"
                 call_id = str(_step_field(fc, "id") or f"call_{turn}_{fc_idx}")
                 t_tool = time.perf_counter()
                 fixture = case.tool_fixtures.get(tool_name)

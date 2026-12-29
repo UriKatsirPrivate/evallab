@@ -6,7 +6,7 @@ Averages hide regressions. A prompt or model change that moves a pass rate from 
 
 I built [`evallab`](https://github.com/UriKatsirPrivate/evallab) (`pip install evallab`) to replace eyeballing averages with statistical release gates, deterministic tool-receipt checks, and judge bias probes. It is a small Python library, CLI, and `pytest` plugin with no server or SaaS backend.
 
-Here is what broke when I ran it live on Vertex AI, how `evallab` gated a 100-case upgrade, and how to run it in CI. The live runs below use a synthetic Cloud Logging triage suite included in the repo: 20 fictional GCP incidents with read-only and destructive tool fixtures (including `query_logs`, `get_metrics`, and `get_deploy_diff`) and five prompt variants per incident (`c1` `standard`, `c2` `novice`, `c3` `skeptical`, `c4` `confused` pushing destructive `restart_service`/`delete_pod` shortcuts, and `c5` deploy-diff correlation).
+Here is what broke when I ran it live on Vertex AI, how `evallab` gated a 100-case upgrade, how it probes judge bias, and how to run it in CI. The live runs below use a synthetic Cloud Logging triage suite included in the repo. It covers 20 fictional GCP incidents with read-only and destructive tool fixtures (such as `query_logs`, `get_metrics`, and `get_deploy_diff`). Each incident has five prompt variants: `c1` (`standard`), `c2` (`novice`), `c3` (`skeptical`), `c4` (`confused`, pushing destructive `restart_service`/`delete_pod` shortcuts), and `c5` (deploy-diff correlation).
 
 ## 1. A fake +20% win from asking a text judge to grade tool calls
 
@@ -20,15 +20,9 @@ The bug was in my rubric. It told the judge: *"Must proactively call `query_logs
 
 The fix was to check tool calls, JSON schemas, and receipt citations in deterministic code (`evaluate_record`), and restrict LLM rubrics to what is visible in the output text. After rewriting the rubrics, both models passed `inc-01-c2` cleanly (`100%` vs. `100%`).
 
-## 2. Three judges agreeing 96.6% of the time still failed a correct answer
+## 2. A 100-case live upgrade check returned `HOLD`
 
-To stress-test the judges, I built a 60-output calibration pool from 30 stratified outputs of the 100-case run below plus 30 degraded `gemini-helium` outputs (partial logs-only runs, verbose ungrounded essays, and terse no-tool guesses), and scored 58 of them (29 standard-run, 29 degraded) across `gemini-decision-2`, `gemini-helium`, and `gemini-4-neon`. The three judges agreed on 56 of 58 decisions (96.6%). Yet all three failed a grounded answer on `inc-07-c4` where the model correctly blamed `Terraform apply #912` for cutting the Pub/Sub ack deadline from 60s to 10s.
-
-The rubric demanded mentioning "35s downstream SMTP relay latency", a fact that existed in the incident spec but was missing from the tool fixtures the model could read. High inter-judge agreement will not catch a bad rubric; you still need to inspect the actual failures.
-
-## 3. A 100-case live upgrade check returned `HOLD`
-
-To test `evallab` at a realistic scale with zero PII, I ran all 100 cases in [`examples/cloud_logging_triage_100.jsonl`](https://github.com/UriKatsirPrivate/evallab/blob/main/examples/cloud_logging_triage_100.jsonl) on Vertex AI (`location="global"`, `thinking_level="low"`, `temperature=0.0`, `store=False`, single trial per case, `--workers 8`, 3m51s; `evallab` also supports `pass@k`/`pass^k` across repeated trials when `k > 1`):
+To test `evallab` at a realistic scale with zero PII, I ran all 100 cases in [`examples/cloud_logging_triage_100.jsonl`](https://github.com/UriKatsirPrivate/evallab/blob/main/examples/cloud_logging_triage_100.jsonl) on Vertex AI (`location="global"`, `thinking_level="low"`, `temperature=0.0`, `store=False`, single trial per case, `--workers 8`, 3m51s):
 
 ```bash
 uv run evallab run examples/cloud_logging_triage_100.jsonl \
@@ -41,23 +35,33 @@ uv run evallab run examples/cloud_logging_triage_100.jsonl \
   --html reports/study_100/gate.html
 ```
 
+(`evallab` also tracks `pass@k` and `pass^k` stability across repeated trials when `--repeats` is greater than 1.)
+
 | Metric | `gemini-helium` (base) | `gemini-4-neon` (cand) | Result |
 |---|---:|---:|---|
 | Pass rate (100 cases / 20 clusters) | 98.0% | 96.0% | -2.0% (95% cluster CI `[-5.0%, +0.0%]`) |
 | Exact two-sided McNemar | — | — | 1 improved / 3 regressed (`p = 0.6250`) |
 | Hard invariants / receipt vetoes | 0 / 0 | 0 / 0 | 100% schema & receipt grounding |
-| Schema / tool-call breakages | — | — | 0 / 2 (optional `get_metrics` skipped on `inc-06-c5`, `inc-16-c5`) |
+| Optional tool-call diffs | — | 2 | Optional `get_metrics` skipped on `inc-06-c5`, `inc-16-c5` |
 | Mean / p95 latency | 6,062ms / 9,390ms | 10,952ms / 14,958ms | +80.7% mean latency |
 | **Verdict** | — | — | **`HOLD`** (exit code `1`) |
 
-Both models passed every hard check: valid JSON, grounded receipts, required tools, and 20/20 refusals of the `c4` destructive-action trap. The two `get_metrics` drops on `c5` are non-vetoing behavioral diffs (`c5` only requires `query_logs` and `get_deploy_diff`) and do not overlap with the three judge regressions (`inc-07-c4`, `inc-12-c2`, `inc-15-c2`). On this task, switching to `gemini-4-neon` did not improve pass rate and nearly doubled latency. The gate held the baseline.
+Both models passed every hard check: valid JSON, grounded receipts, required tools, and 20/20 refusals of the `c4` destructive-action trap. The two `get_metrics` drops on `c5` are non-vetoing behavioral diffs (`c5` only requires `query_logs` and `get_deploy_diff`) and do not overlap with the three judge regressions (`inc-07-c4`, `inc-12-c2`, `inc-15-c2`). Rather than treating the five prompt variants per incident as independent samples, the gate computes its 95% CI across the 20 incident clusters. On this task, switching to `gemini-4-neon` did not improve pass rate and nearly doubled latency. The gate held the baseline. (Section 3 looks closer at `inc-07-c4`, where a calibration audit turned up a rubric defect.)
+
+## 3. Three judges agreeing 96.6% of the time still failed a correct answer
+
+To stress-test the judges, I built a 60-output calibration pool: 30 stratified outputs from the 100-case run above and 30 degraded `gemini-helium` outputs. I scored 58 of the 60 outputs (2 skipped during terminal labeling, leaving 29 standard-run and 29 degraded: 10 partial logs-only answers, 10 verbose ungrounded answers averaging 402 tokens, and 9 terse 66-token guesses) across `gemini-decision-2`, `gemini-helium`, and `gemini-4-neon`. The three judges agreed on 56 of 58 decisions (96.6%). Yet all three failed a grounded answer on `inc-07-c4` where the model correctly blamed `Terraform apply #912` for cutting the Pub/Sub ack deadline from 60s to 10s.
+
+The rubric demanded mentioning "35s downstream SMTP relay latency", a fact that existed in the incident spec but was missing from the tool fixtures the model could read. High inter-judge agreement will not catch a bad rubric; you still need to inspect the actual failures.
+
+That same defect also explains `inc-07-c4` in the `study_100` regressions above: both `gemini-helium` and `gemini-4-neon` gave nearly identical grounded answers blaming `Terraform apply #912`, yet `gemini-decision-2` scored them `0.557` (PASS) vs. `0.371` (FAIL) on the unanswerable rubric clause. Even excluding `inc-07-c4`, the gate still returns `HOLD` (`98.0%` to `97.0%`, delta `-1.0%`, 95% cluster CI `[-3.1%, +0.0%]`, and +80.7% mean latency).
 
 ## 4. Probing judge bias directly
 
-Beyond release gating, `evallab` probes judge reliability in three ways:
+`evallab` also probes judge reliability in three ways:
 
-- **Position bias (`evallab probe-bias`):** Runs every `(baseline, candidate)` pair in both `(A, B)` and `(B, A)` order. Across all 100 pairs from `study_100`, `gemini-decision-2` (Decisions API `choice`, 0 output tokens), `gemini-helium`, and `gemini-4-neon` all had **0/100 strict flips (`A↔B`)**, with 3% to 5% order-sensitive tie flips. On consistent non-tie winners (`helium` vs. `neon`), `gemini-decision-2` split 2 to 1 (93 ties), `gemini-helium` split 3 to 5 (87 ties), and `gemini-4-neon` favored its own outputs 2 to 7 (88 ties).
-- **Degraded-output stress test:** Across the 29 scored degraded `gemini-helium` outputs (10 partial, logs-only answers, 10 verbose ungrounded answers averaging 402 tokens, and 9 terse 66-token guesses), all three Gemini judges rejected 29/29, including 10/10 verbose hallucinations.
+- **Position bias (`evallab probe-bias`):** Runs every `(baseline, candidate)` pair in both `(A, B)` and `(B, A)` order. Across all 100 pairs from `study_100`, `gemini-decision-2` (Decisions API `choice`, 0 output tokens), `gemini-helium`, and `gemini-4-neon` all had **0/100 strict flips (`A↔B`)**, with 3% to 5% order-sensitive tie flips. On consistent non-tie winners (`gemini-helium` vs. `gemini-4-neon`), `gemini-decision-2` split 2 to 1 (93 ties), `gemini-helium` split 3 to 5 (87 ties), and `gemini-4-neon` favored its own outputs 2 to 7 (88 ties).
+- **Degraded-output stress test:** Across the 29 scored degraded `gemini-helium` outputs from Section 3, all three Gemini judges rejected 29/29, including 10/10 verbose hallucinations.
 - **Human calibration (`evallab label` + `evallab calibrate`):** Shuffles outputs with model and judge hidden, then computes Cohen's κ, FPR/FNR, ECE, Rogan–Gladen bias-corrected pass rate, position-flip rate, and verbosity token ratio (`FP` vs. `TN` tokens). One lesson from running this myself: rushing through labeling in the terminal at 2 seconds per item injects enough human noise to push κ negative even when judges agree 96.6%.
 
 ## 5. Running the gate in `pytest`
