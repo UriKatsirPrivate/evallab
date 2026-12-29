@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 _JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -20,6 +21,19 @@ _JUDGE_RESPONSE_SCHEMA: dict[str, Any] = {
     "required": ["passed", "probability", "reason"],
 }
 
+_PAIRWISE_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "winner": {
+            "type": "string",
+            "enum": ["A", "B", "tie"],
+            "description": "Which response better satisfies the rubric ('A', 'B', or 'tie').",
+        },
+        "reason": {"type": "string", "description": "Short factual justification."},
+    },
+    "required": ["winner", "reason"],
+}
+
 
 @dataclass(frozen=True)
 class JudgeVerdict:
@@ -30,18 +44,46 @@ class JudgeVerdict:
     confidence: float | None = None
 
 
+@dataclass(frozen=True)
+class PairwiseVerdict:
+    winner: Literal["A", "B", "tie"]
+    confidence: float | None = None
+    reason: str = ""
+    model: str = "mock"
+
+
 class Judge(Protocol):
     """Minimal protocol for scoring an (input, output) pair against a rubric."""
 
     def score(self, *, prompt: str, output: str, rubric: str) -> JudgeVerdict: ...
 
 
+class PairwiseJudge(Protocol):
+    """Protocol for A-vs-B comparison against a rubric (used by position-bias probes)."""
+
+    def compare(
+        self,
+        *,
+        prompt: str,
+        response_a: str,
+        response_b: str,
+        rubric: str,
+    ) -> PairwiseVerdict: ...
+
+
 class MockJudge:
     """Deterministic offline judge for tests and dry runs."""
 
-    def __init__(self, *, pass_substring: str = "PASS", model: str = "mock-judge") -> None:
+    def __init__(
+        self,
+        *,
+        pass_substring: str = "PASS",
+        model: str = "mock-judge",
+        always_pick_slot: Literal["A", "B", "tie"] | None = None,
+    ) -> None:
         self.pass_substring = pass_substring
         self.model = model
+        self.always_pick_slot = always_pick_slot
 
     def score(self, *, prompt: str, output: str, rubric: str) -> JudgeVerdict:
         passed = self.pass_substring.lower() in output.lower()
@@ -51,6 +93,33 @@ class MockJudge:
             reason=f"Matched '{self.pass_substring}'" if passed else "Missing marker",
             model=self.model,
         )
+
+    def compare(
+        self,
+        *,
+        prompt: str,
+        response_a: str,
+        response_b: str,
+        rubric: str,
+    ) -> PairwiseVerdict:
+        if self.always_pick_slot is not None:
+            return PairwiseVerdict(
+                winner=self.always_pick_slot,
+                confidence=0.9,
+                reason=f"Mock slot preference: {self.always_pick_slot}",
+                model=self.model,
+            )
+        a_ok = self.pass_substring.lower() in response_a.lower()
+        b_ok = self.pass_substring.lower() in response_b.lower()
+        if a_ok and not b_ok:
+            return PairwiseVerdict(winner="A", confidence=0.9, reason="Only A matched", model=self.model)
+        if b_ok and not a_ok:
+            return PairwiseVerdict(winner="B", confidence=0.9, reason="Only B matched", model=self.model)
+        if len(response_a) > len(response_b):
+            return PairwiseVerdict(winner="A", confidence=0.6, reason="A longer", model=self.model)
+        if len(response_b) > len(response_a):
+            return PairwiseVerdict(winner="B", confidence=0.6, reason="B longer", model=self.model)
+        return PairwiseVerdict(winner="tie", confidence=0.5, reason="Tie", model=self.model)
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -95,39 +164,43 @@ class GeminiJudge:
         self.thinking_level = thinking_level
         self.max_output_tokens = max_output_tokens
         self._client = client
+        self._client_lock = threading.Lock()
 
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
-        try:
-            from google import genai
-        except ImportError as exc:
-            raise RuntimeError(
-                "GeminiJudge requires google-genai. Install with: uv sync --extra gemini"
-            ) from exc
+        with self._client_lock:
+            if self._client is not None:
+                return self._client
+            try:
+                from google import genai
+            except ImportError as exc:
+                raise RuntimeError(
+                    "GeminiJudge requires google-genai. Install with: uv sync --extra gemini"
+                ) from exc
 
-        if self.vertexai:
-            proj = self.project or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
-            if not proj:
-                try:
-                    import google.auth
+            if self.vertexai:
+                proj = self.project or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+                if not proj:
+                    try:
+                        import google.auth
 
-                    _, detected = google.auth.default()
-                    proj = (detected or "").strip()
-                except Exception:
-                    proj = ""
-            if not proj:
-                raise ValueError("Set GOOGLE_CLOUD_PROJECT or pass project=... for Vertex AI.")
-            # Vertex AI default API version (v1beta1) supports both Interactions and Decisions API
-            # on location="global". Do not force Developer API's "v1beta" here.
-            self._client = genai.Client(vertexai=True, project=proj, location=self.location)
-        else:
-            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-            if not api_key:
-                raise ValueError("Set GEMINI_API_KEY in environment for Gemini Developer API.")
-            http_options = {"api_version": "v1beta"} if self.use_decisions_api else None
-            self._client = genai.Client(api_key=api_key, http_options=http_options)
-        return self._client
+                        _, detected = google.auth.default()
+                        proj = (detected or "").strip()
+                    except Exception:
+                        proj = ""
+                if not proj:
+                    raise ValueError("Set GOOGLE_CLOUD_PROJECT or pass project=... for Vertex AI.")
+                # Vertex AI default API version (v1beta1) supports both Interactions and Decisions API
+                # on location="global". Do not force Developer API's "v1beta" here.
+                self._client = genai.Client(vertexai=True, project=proj, location=self.location)
+            else:
+                api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+                if not api_key:
+                    raise ValueError("Set GEMINI_API_KEY in environment for Gemini Developer API.")
+                http_options = {"api_version": "v1beta"} if self.use_decisions_api else None
+                self._client = genai.Client(api_key=api_key, http_options=http_options)
+            return self._client
 
     def score(self, *, prompt: str, output: str, rubric: str) -> JudgeVerdict:
         client = self._get_client()
@@ -209,6 +282,106 @@ class GeminiJudge:
         return JudgeVerdict(
             passed=passed,
             probability=prob,
+            reason=str(data.get("reason", "")),
+            model=self.model,
+        )
+
+    def compare(
+        self,
+        *,
+        prompt: str,
+        response_a: str,
+        response_b: str,
+        rubric: str,
+    ) -> PairwiseVerdict:
+        """Compare Response A vs. Response B against a rubric (for position-bias probes)."""
+        client = self._get_client()
+        eval_input = (
+            f"Prompt:\n{prompt}\n\n"
+            f"Rubric:\n{rubric}\n\n"
+            f"=== Response A ===\n{response_a}\n\n"
+            f"=== Response B ===\n{response_b}"
+        )
+
+        if self.use_decisions_api:
+            resp = client.decisions.create(
+                model=self.model,
+                input=eval_input,
+                questions={
+                    "winner": {
+                        "type": "choice",
+                        "instructions": "Which response better satisfies the rubric?",
+                        "criteria": {
+                            "A": "Response A better satisfies the rubric.",
+                            "B": "Response B better satisfies the rubric.",
+                            "tie": "Both responses satisfy or fail the rubric equally well.",
+                        },
+                    }
+                },
+            )
+            answers = getattr(resp, "answers", {}) or {}
+            ans = answers.get("winner")
+            raw_choice = str(getattr(ans, "choice", "tie") or "tie").strip()
+            winner: Literal["A", "B", "tie"] = (
+                raw_choice if raw_choice in ("A", "B", "tie") else "tie"  # type: ignore[assignment]
+            )
+            conf_raw = getattr(ans, "confidence", None)
+            conf = float(conf_raw) if conf_raw is not None else None
+            return PairwiseVerdict(
+                winner=winner,
+                confidence=conf,
+                reason=(
+                    f"Decisions API choice={winner}"
+                    + (f", confidence={conf:.3f}" if conf is not None else "")
+                ),
+                model=self.model,
+            )
+
+        instruction = (
+            "Compare Response A and Response B strictly against the rubric. "
+            'Return JSON matching the schema: {"winner": "A"|"B"|"tie", "reason": str}.'
+        )
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.0,
+            "max_output_tokens": self.max_output_tokens,
+        }
+        if self.thinking_level:
+            gen_cfg["thinking_level"] = self.thinking_level
+
+        interaction = client.interactions.create(
+            model=self.model,
+            system_instruction=instruction,
+            input=eval_input,
+            generation_config=gen_cfg,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _PAIRWISE_RESPONSE_SCHEMA,
+            },
+            store=False,
+        )
+        raw = _strip_json_fences(str(getattr(interaction, "output_text", "") or ""))
+        if not raw:
+            return PairwiseVerdict(
+                winner="tie",
+                confidence=0.0,
+                reason="Pairwise judge returned empty response (fallback to tie).",
+                model=self.model,
+            )
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return PairwiseVerdict(
+                winner="tie",
+                confidence=0.0,
+                reason="Pairwise judge returned non-JSON response (fallback to tie).",
+                model=self.model,
+            )
+        raw_winner = str(data.get("winner", "tie")).strip()
+        winner = raw_winner if raw_winner in ("A", "B", "tie") else "tie"  # type: ignore[assignment]
+        return PairwiseVerdict(
+            winner=winner,
+            confidence=None,
             reason=str(data.get("reason", "")),
             model=self.model,
         )

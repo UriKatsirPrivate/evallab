@@ -13,9 +13,9 @@ Built as a lightweight, zero-SaaS Python library and CLI (`pip install evallab`)
 uv sync --extra dev --extra gemini
 uv run pytest
 
-# Run live A/B regression check on the 100-case synthetic Cloud Logging triage suite
+# Run live A/B regression check concurrently on the 100-case synthetic Cloud Logging triage suite
 uv run evallab run examples/cloud_logging_triage_100.jsonl \
-  --limit 10 \
+  --limit 10 --workers 5 \
   --model gemini-helium \
   --candidate-model gemini-4-neon \
   --judge gemini-decision-2 \
@@ -24,12 +24,26 @@ uv run evallab run examples/cloud_logging_triage_100.jsonl \
   --html reports/upgrade/gate.html
 
 # Or dry-run offline with deterministic mocks
-uv run evallab run examples/cloud_logging_triage_100.jsonl --mock --limit 10 --candidate-model mock-cand
+uv run evallab run examples/cloud_logging_triage_100.jsonl --mock --limit 10 --workers 4 --candidate-model mock-cand
+
+# Blind-label model outputs in the terminal (resumable, model & judge hidden)
+uv run evallab label reports/upgrade/baseline.jsonl reports/upgrade/candidate.jsonl \
+  --out labels/human_labels.jsonl
+
+# Probe A/B vs. B/A position bias for a judge
+uv run evallab probe-bias reports/upgrade/baseline.jsonl reports/upgrade/candidate.jsonl \
+  --judge gemini-decision-2 --workers 5 --out reports/flips_decision2.jsonl
+
+# Score the same human labels across multiple Gemini judges and emit calibration reports
+uv run evallab score-judge labels/human_labels.jsonl \
+  --judge gemini-decision-2 --workers 5 \
+  --flips reports/flips_decision2.jsonl \
+  --out reports/cal_decision2.jsonl --calibrate --html reports/cal_decision2.html
 
 # Run regression gate on existing JSONL trials
 uv run evallab gate examples/baseline.jsonl examples/candidate.jsonl --html reports/gate.html
 
-# Run judge calibration diagnostics on synthetic blinded labels
+# Run judge calibration diagnostics on existing labeled JSONL
 uv run evallab calibrate examples/judge_calibration.jsonl --html reports/calibration.html
 ```
 

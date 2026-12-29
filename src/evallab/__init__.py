@@ -3,7 +3,16 @@
 from evallab.calibration import calibrate
 from evallab.gating import gate
 from evallab.invariants import evaluate_record
-from evallab.judges import GeminiJudge, Judge, JudgeVerdict, MockJudge
+from evallab.judges import (
+    GeminiJudge,
+    Judge,
+    JudgeVerdict,
+    MockJudge,
+    PairwiseJudge,
+    PairwiseVerdict,
+)
+from evallab.labeling import BlindedItem, build_blinded_queue, run_blinded_labeling
+from evallab.probes import ProbeSummary, run_position_bias_probes, score_calibration_samples
 from evallab.runner import (
     ExecutionResult,
     GeminiTargetExecutor,
@@ -28,6 +37,7 @@ from evallab.schemas import (
 )
 
 __all__ = [
+    "BlindedItem",
     "CalibrationConfig",
     "CalibrationReport",
     "CalibrationSample",
@@ -44,13 +54,20 @@ __all__ = [
     "MockJudge",
     "MockTargetExecutor",
     "PairwiseFlipSample",
+    "PairwiseJudge",
+    "PairwiseVerdict",
+    "ProbeSummary",
     "SchemaBreakageDiff",
     "TargetExecutor",
     "ToolCallBreakageDiff",
     "ToolFixture",
     "ToolReceipt",
+    "build_blinded_queue",
     "calibrate",
     "evaluate_record",
     "gate",
+    "run_blinded_labeling",
+    "run_position_bias_probes",
     "run_suite",
+    "score_calibration_samples",
 ]
