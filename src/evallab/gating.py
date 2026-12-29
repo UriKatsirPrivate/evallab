@@ -27,6 +27,19 @@ def exact_mcnemar_p_value(b_improved: int, c_regressed: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
+def _percentile(values: list[float], p: float) -> float:
+    """Linear-interpolated percentile (0 <= p <= 100) over a non-empty list."""
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (p / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return ordered[lo]
+    return ordered[lo] + (rank - lo) * (ordered[hi] - ordered[lo])
+
+
 def _cluster_bootstrap_delta_ci(
     cluster_deltas: list[list[float]],
     *,
@@ -85,6 +98,8 @@ def gate(
 
     base_costs: list[float] = []
     cand_costs: list[float] = []
+    base_latencies: list[float] = []
+    cand_latencies: list[float] = []
 
     for cid in common_cases:
         b_recs = sorted(base_by_case[cid], key=lambda r: r.run_index)
@@ -92,6 +107,7 @@ def gate(
         group_id = c_recs[0].cluster_key
 
         b_outcomes: list[bool] = []
+        b_lats: list[float] = []
         b_schema_viols: set[str] = set()
         b_schema_clean = 0
         has_schema_contract = False
@@ -110,8 +126,12 @@ def gate(
                 b_schema_clean += 1
             if r.cost_usd is not None:
                 base_costs.append(r.cost_usd)
+            if r.latency_ms is not None:
+                base_latencies.append(r.latency_ms)
+                b_lats.append(r.latency_ms)
 
         c_outcomes: list[bool] = []
+        c_lats: list[float] = []
         c_violations: list[str] = []
         c_schema_viols: set[str] = set()
         c_schema_clean = 0
@@ -137,6 +157,9 @@ def gate(
                 c_vetoes += 1
             if r.cost_usd is not None:
                 cand_costs.append(r.cost_usd)
+            if r.latency_ms is not None:
+                cand_latencies.append(r.latency_ms)
+                c_lats.append(r.latency_ms)
 
         b_valid_json_rate = b_schema_clean / len(b_recs)
         c_valid_json_rate = c_schema_clean / len(c_recs)
@@ -220,6 +243,12 @@ def gate(
                 candidate_pass_all_k=all(c_outcomes),
                 baseline_pass_any_k=any(b_outcomes),
                 candidate_pass_any_k=any(c_outcomes),
+                baseline_mean_latency_ms=(
+                    round(sum(b_lats) / len(b_lats), 2) if b_lats else None
+                ),
+                candidate_mean_latency_ms=(
+                    round(sum(c_lats) / len(c_lats), 2) if c_lats else None
+                ),
                 candidate_violations=sorted(set(c_violations)),
                 candidate_receipt_vetoes=c_vetoes,
                 direction=direction,
@@ -246,6 +275,21 @@ def gate(
 
     base_mean_cost = sum(base_costs) / len(base_costs) if base_costs else None
     cand_mean_cost = sum(cand_costs) / len(cand_costs) if cand_costs else None
+
+    base_mean_lat = sum(base_latencies) / len(base_latencies) if base_latencies else None
+    cand_mean_lat = sum(cand_latencies) / len(cand_latencies) if cand_latencies else None
+    base_p95_lat = _percentile(base_latencies, 95.0) if base_latencies else None
+    cand_p95_lat = _percentile(cand_latencies, 95.0) if cand_latencies else None
+    lat_delta_ms = (
+        cand_mean_lat - base_mean_lat
+        if base_mean_lat is not None and cand_mean_lat is not None
+        else None
+    )
+    lat_delta_ratio = (
+        lat_delta_ms / base_mean_lat
+        if lat_delta_ms is not None and base_mean_lat
+        else None
+    )
 
     reasons: list[str] = []
     if cand_invariant_failures > cfg.max_hard_invariant_failures:
@@ -278,6 +322,25 @@ def gate(
                 f"Mean cost increased by {ratio:.1%}, exceeding limit "
                 f"({cfg.max_cost_increase_ratio:.1%})."
             )
+    if (
+        cfg.max_latency_increase_ratio is not None
+        and lat_delta_ratio is not None
+        and lat_delta_ratio > cfg.max_latency_increase_ratio
+    ):
+        reasons.append(
+            f"Mean latency increased by {lat_delta_ratio:.1%} "
+            f"({base_mean_lat:.0f}ms → {cand_mean_lat:.0f}ms), exceeding limit "
+            f"({cfg.max_latency_increase_ratio:.1%})."
+        )
+    if (
+        cfg.max_p95_latency_ms is not None
+        and cand_p95_lat is not None
+        and cand_p95_lat > cfg.max_p95_latency_ms
+    ):
+        reasons.append(
+            f"Candidate p95 latency ({cand_p95_lat:.0f}ms) exceeded limit "
+            f"({cfg.max_p95_latency_ms:.0f}ms)."
+        )
 
     verdict = "HOLD" if reasons else "SHIP"
     if not reasons:
@@ -308,5 +371,11 @@ def gate(
         tool_call_breakages=tool_call_breakages,
         baseline_mean_cost_usd=round(base_mean_cost, 6) if base_mean_cost is not None else None,
         candidate_mean_cost_usd=round(cand_mean_cost, 6) if cand_mean_cost is not None else None,
+        baseline_mean_latency_ms=round(base_mean_lat, 2) if base_mean_lat is not None else None,
+        candidate_mean_latency_ms=round(cand_mean_lat, 2) if cand_mean_lat is not None else None,
+        baseline_p95_latency_ms=round(base_p95_lat, 2) if base_p95_lat is not None else None,
+        candidate_p95_latency_ms=round(cand_p95_lat, 2) if cand_p95_lat is not None else None,
+        latency_delta_ms=round(lat_delta_ms, 2) if lat_delta_ms is not None else None,
+        latency_delta_ratio=round(lat_delta_ratio, 4) if lat_delta_ratio is not None else None,
         cases=case_comparisons,
     )

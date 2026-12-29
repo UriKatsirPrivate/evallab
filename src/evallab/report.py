@@ -12,6 +12,37 @@ def _e(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _fmt_latency_pair(base_ms: float | None, cand_ms: float | None) -> str:
+    if base_ms is None and cand_ms is None:
+        return "—"
+    b_txt = f"{base_ms:.0f}ms" if base_ms is not None else "n/a"
+    c_txt = f"{cand_ms:.0f}ms" if cand_ms is not None else "n/a"
+    if base_ms and cand_ms is not None:
+        pct = (cand_ms - base_ms) / base_ms
+        return f"{b_txt} → {c_txt} ({pct:+.1%})"
+    return f"{b_txt} → {c_txt}"
+
+
+def _fmt_latency_summary(report: GateReport) -> str:
+    if report.baseline_mean_latency_ms is None or report.candidate_mean_latency_ms is None:
+        return "n/a"
+    ratio = (
+        f" ({report.latency_delta_ratio:+.1%})"
+        if report.latency_delta_ratio is not None
+        else ""
+    )
+    p95 = ""
+    if report.baseline_p95_latency_ms is not None and report.candidate_p95_latency_ms is not None:
+        p95 = (
+            f"; p95 {report.baseline_p95_latency_ms:.0f}ms → "
+            f"{report.candidate_p95_latency_ms:.0f}ms"
+        )
+    return (
+        f"mean {report.baseline_mean_latency_ms:.0f}ms → "
+        f"{report.candidate_mean_latency_ms:.0f}ms{ratio}{p95}"
+    )
+
+
 def render_gate_markdown(report: GateReport) -> str:
     lines = [
         f"# evallab Regression Gate — {report.verdict}",
@@ -28,6 +59,7 @@ def render_gate_markdown(report: GateReport) -> str:
         f"{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}",
         f"- **Schema / Tool-call breakages:** "
         f"{report.schema_breakage_count} / {report.tool_call_breakage_count}",
+        f"- **Latency:** {_fmt_latency_summary(report)}",
         "",
         "## Reasons",
     ]
@@ -71,15 +103,16 @@ def render_gate_markdown(report: GateReport) -> str:
             "",
             "## Case Breakdown",
             "",
-            "| Case | Group | Base | Cand | Direction | Violations |",
-            "|---|---|---:|---:|---|---|",
+            "| Case | Group | Base | Cand | Latency | Direction | Violations |",
+            "|---|---|---:|---:|---|---|---|",
         ]
     )
     for c in report.cases:
         viols = ", ".join(c.candidate_violations) if c.candidate_violations else "—"
+        lat = _fmt_latency_pair(c.baseline_mean_latency_ms, c.candidate_mean_latency_ms)
         lines.append(
             f"| `{c.case_id}` | `{c.group_id}` | {c.baseline_pass_rate:.0%} | "
-            f"{c.candidate_pass_rate:.0%} | {c.direction} | {viols} |"
+            f"{c.candidate_pass_rate:.0%} | {lat} | {c.direction} | {viols} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -93,6 +126,7 @@ def render_gate_html(report: GateReport) -> str:
         f"<td><code>{_e(c.group_id)}</code></td>"
         f"<td>{_e(f'{c.baseline_pass_rate:.0%}')}</td>"
         f"<td>{_e(f'{c.candidate_pass_rate:.0%}')}</td>"
+        f"<td>{_e(_fmt_latency_pair(c.baseline_mean_latency_ms, c.candidate_mean_latency_ms))}</td>"
         f"<td>{_e(c.direction)}</td>"
         f"<td>{_e(', '.join(c.candidate_violations) if c.candidate_violations else '—')}</td>"
         "</tr>"
@@ -152,12 +186,13 @@ def render_gate_html(report: GateReport) -> str:
         f"<div class=\"card\"><strong>Exact McNemar</strong><div>{_e(f'{report.mcnemar_b_improved}↑ / {report.mcnemar_c_regressed}↓ (p={report.mcnemar_p_value:.4f})')}</div></div>"
         f"<div class=\"card\"><strong>Hard / Receipt Vetoes</strong><div>{_e(f'{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}')}</div></div>"
         f"<div class=\"card\"><strong>Schema / Tool Breakages</strong><div>{_e(f'{report.schema_breakage_count} / {report.tool_call_breakage_count}')}</div></div>"
+        f"<div class=\"card\"><strong>Latency (mean / p95)</strong><div>{_e(_fmt_latency_summary(report))}</div></div>"
         "</div>\n"
         f"<h2>Reasons</h2><ul>{reason_items}</ul>\n"
         f"{schema_section}"
         f"{tool_section}"
         "<h2>Case Breakdown</h2><table><thead><tr>"
-        "<th>Case</th><th>Group</th><th>Base</th><th>Cand</th><th>Direction</th><th>Violations</th>"
+        "<th>Case</th><th>Group</th><th>Base</th><th>Cand</th><th>Latency</th><th>Direction</th><th>Violations</th>"
         f"</tr></thead><tbody>{rows}</tbody></table>\n</body>\n</html>\n"
     )
 

@@ -88,3 +88,35 @@ def test_gate_tracks_pass_at_k_and_pass_all_k() -> None:
     assert report.baseline_pass_at_k == 1.0
     assert report.baseline_pass_all_k == 0.0
     assert report.candidate_pass_all_k == 1.0
+
+
+def test_gate_tracks_and_enforces_latency_regressions() -> None:
+    base = [
+        EvalRecord(case_id=f"c{i}", group_id=f"g{i}", passed=True, latency_ms=1000.0 + i * 100.0)
+        for i in range(5)
+    ]
+    cand = [
+        EvalRecord(case_id=f"c{i}", group_id=f"g{i}", passed=True, latency_ms=2000.0 + i * 200.0)
+        for i in range(5)
+    ]
+    report_unbounded = gate(base, cand, GateConfig(bootstrap_samples=200))
+    assert report_unbounded.verdict == "SHIP"
+    assert report_unbounded.baseline_mean_latency_ms == pytest.approx(1200.0)
+    assert report_unbounded.candidate_mean_latency_ms == pytest.approx(2400.0)
+    assert report_unbounded.latency_delta_ms == pytest.approx(1200.0)
+    assert report_unbounded.latency_delta_ratio == pytest.approx(1.0)
+    assert report_unbounded.candidate_p95_latency_ms == pytest.approx(2760.0)
+    assert report_unbounded.cases[0].baseline_mean_latency_ms == pytest.approx(1000.0)
+    assert report_unbounded.cases[0].candidate_mean_latency_ms == pytest.approx(2000.0)
+
+    report_ratio_hold = gate(
+        base, cand, GateConfig(bootstrap_samples=200, max_latency_increase_ratio=0.25)
+    )
+    assert report_ratio_hold.verdict == "HOLD"
+    assert any("Mean latency increased" in r for r in report_ratio_hold.reasons)
+
+    report_p95_hold = gate(
+        base, cand, GateConfig(bootstrap_samples=200, max_p95_latency_ms=2500.0)
+    )
+    assert report_p95_hold.verdict == "HOLD"
+    assert any("p95 latency" in r for r in report_p95_hold.reasons)

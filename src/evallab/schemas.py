@@ -119,6 +119,8 @@ class GateConfig(BaseModel):
     require_receipt_grounding: bool = True
     max_hard_invariant_failures: int = Field(default=0, ge=0)
     max_cost_increase_ratio: float | None = Field(default=None, ge=0.0)
+    max_latency_increase_ratio: float | None = Field(default=None, ge=0.0)
+    max_p95_latency_ms: float | None = Field(default=None, gt=0.0)
 
 
 class CaseComparison(BaseModel):
@@ -132,6 +134,8 @@ class CaseComparison(BaseModel):
     candidate_pass_all_k: bool
     baseline_pass_any_k: bool
     candidate_pass_any_k: bool
+    baseline_mean_latency_ms: float | None = None
+    candidate_mean_latency_ms: float | None = None
     candidate_violations: list[str] = Field(default_factory=list)
     candidate_receipt_vetoes: int = 0
     direction: Literal["improved", "regressed", "unchanged"]
@@ -164,6 +168,12 @@ class GateReport(BaseModel):
     tool_call_breakages: list[ToolCallBreakageDiff] = Field(default_factory=list)
     baseline_mean_cost_usd: float | None = None
     candidate_mean_cost_usd: float | None = None
+    baseline_mean_latency_ms: float | None = None
+    candidate_mean_latency_ms: float | None = None
+    baseline_p95_latency_ms: float | None = None
+    candidate_p95_latency_ms: float | None = None
+    latency_delta_ms: float | None = None
+    latency_delta_ratio: float | None = None
     cases: list[CaseComparison] = Field(default_factory=list)
 
 
