@@ -2,7 +2,7 @@
 
 Statistical regression gating, code-enforced execution-receipt vetoes, and LLM-judge calibration for AI systems.
 
-![evallab overview](docs/evallab-overview.png)
+![evallab overview](https://raw.githubusercontent.com/UriKatsirPrivate/evallab/main/docs/evallab-overview.png)
 
 Built as a lightweight, zero-SaaS Python library and CLI (`pip install evallab`) so you can:
 1. **Gate prompt/model upgrades statistically (`evallab gate`)** — group-clustered paired bootstrap CIs, exact two-sided McNemar's test, `pass@k` / `pass^k` flakiness, strict-conjunction hard invariants, and execution-receipt vetoes that block ungrounded claims.
@@ -84,7 +84,7 @@ uv run pytest -m evallab --evallab-report-dir reports/ci --evallab-max-latency-r
 
 ## Live Intra-Gemini Benchmark (100-Case Synthetic Cloud Logging Triage)
 
-Observed on Vertex AI (`location="global"`, `thinking_level="low"`, `temperature=0.0`, `store=False`, 2026-12-29) over [cloud_logging_triage_100.jsonl](examples/cloud_logging_triage_100.jsonl) (100 zero-PII cases across 20 incident clusters):
+Observed on Vertex AI (`location="global"`, `thinking_level="low"`, `temperature=0.0`, `store=False`, 2026-12-29) over [cloud_logging_triage_100.jsonl](https://github.com/UriKatsirPrivate/evallab/blob/main/examples/cloud_logging_triage_100.jsonl) (100 zero-PII cases across 20 incident clusters):
 
 ### Regression Gate (`gemini-helium` → `gemini-4-neon`, judged by `gemini-decision-2`)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 
 import typer
@@ -90,7 +91,11 @@ def _build_judge(
 @app.command()
 def info() -> None:
     """Show installed evallab version and commands."""
-    typer.echo("evallab 0.1.0 — statistical regression gating & judge calibration")
+    try:
+        ver = pkg_version("evallab")
+    except PackageNotFoundError:
+        ver = "0.1.1"
+    typer.echo(f"evallab {ver} — statistical regression gating & judge calibration")
     typer.echo("Commands: run, gate, label, probe-bias, score-judge, calibrate, info")
 
 
