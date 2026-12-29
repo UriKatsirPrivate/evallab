@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 import re
+from typing import TypeVar
 
+from pydantic import BaseModel
 import typer
 
+from evallab._utils import sanitize_terminal_text
 from evallab.calibration import calibrate as run_calibrate
 from evallab.gating import gate as run_gate
-from evallab.io import DEFAULT_MAX_YAML_BYTES, load_jsonl, load_yaml_config, write_jsonl
+from evallab.io import (
+    DEFAULT_MAX_YAML_BYTES,
+    load_jsonl,
+    load_yaml_config,
+    read_bounded_text,
+    safe_child_path,
+    safe_slug,
+    write_jsonl,
+)
 from evallab.judges import GeminiJudge, MockJudge
 from evallab.labeling import build_blinded_queue, load_labeled_keys, run_blinded_labeling
 from evallab.probes import run_position_bias_probes, score_calibration_samples
@@ -36,32 +48,77 @@ from evallab.schemas import (
     PairwiseFlipSample,
 )
 
+_TReport = TypeVar("_TReport", bound=BaseModel)
+
 app = typer.Typer(
     name="evallab",
     help="Statistical LLM regression gating and LLM-judge bias calibration.",
     no_args_is_help=True,
 )
 
+_JUDGE_BACKENDS = "gemini-decision-2, gemini-helium, gemini-4-neon, mock, mock-biased"
+_RUN_JUDGE_HELP = f"Judge backend: none, off, {_JUDGE_BACKENDS}."
+_PAIRWISE_JUDGE_HELP = f"Pairwise judge backend: {_JUDGE_BACKENDS}."
+_SCORE_JUDGE_HELP = f"Judge backend: {_JUDGE_BACKENDS}."
 
-_SECRET_RE = re.compile(
-    r"(?:(key|api_key|token)=[^\s&'\"<>]+|AIza[0-9A-Za-z_-]{20,}|pypi-[0-9A-Za-z_-]{20,}|Bearer\s+[A-Za-z0-9._~+/=-]+)",
-    re.IGNORECASE,
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r'("(?:x-goog-api-key|api_key|access_token|client_secret|password|token|key)"\s*:\s*)"[^"]*"',
+            re.IGNORECASE,
+        ),
+        r'\1"[REDACTED]"',
+    ),
+    (
+        re.compile(
+            r"\b(x-goog-api-key|api_key|access_token|client_secret|password|token|key)=([^\s&'\"<>,;]+)",
+            re.IGNORECASE,
+        ),
+        r"\1=[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\b(Authorization)\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+",
+            re.IGNORECASE,
+        ),
+        r"\1: [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\b(x-goog-api-key|api_key|access_token|client_secret|password|token)\s*:\s*[^\s,'\"<>;]+",
+            re.IGNORECASE,
+        ),
+        r"\1: [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?:AIza[0-9A-Za-z_-]{20,}|pypi-[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]+|Bearer\s+[A-Za-z0-9._~+/=-]+)",
+            re.IGNORECASE,
+        ),
+        "[REDACTED]",
+    ),
 )
 
 
 def _redact_secrets(text: str) -> str:
     """Scrub potential credentials from error messages before printing to stderr."""
-    return _SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]" if m.group(1) else "[REDACTED]", text)
+    out = text
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _fail_cli(exc: Exception) -> None:
+    """Print a sanitized, secret-redacted error message to stderr and exit with code 2."""
+    msg = sanitize_terminal_text(_redact_secrets(str(exc)))
+    typer.echo(f"Error: {msg}", err=True)
+    raise typer.Exit(code=2) from exc
 
 
 def _safe_model_output_path(base_dir: Path, model: str) -> Path:
     """Derive a safe JSONL filename inside base_dir without allowing path traversal."""
-    root = base_dir.resolve()
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model).strip("._-") or "model"
-    target = (root / f"{slug}.jsonl").resolve()
-    if not target.is_relative_to(root):
-        raise ValueError(f"Unsafe model identifier for output path: {model!r}")
-    return target
+    slug = safe_slug(model, fallback="model")
+    return safe_child_path(base_dir, f"{slug}.jsonl")
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -70,18 +127,32 @@ def _write_text(path: Path, content: str) -> None:
     resolved.write_text(content, encoding="utf-8")
 
 
+def _emit_report(
+    md: str,
+    html_renderer: Callable[[_TReport], str],
+    report: _TReport,
+    *,
+    html_out: Path | None,
+    md_out: Path | None,
+    json_out: Path | None,
+    passed: bool,
+) -> None:
+    """Print Markdown report, write requested artifacts, and exit 1 when gate/audit fails."""
+    typer.echo(md)
+    if html_out is not None:
+        _write_text(html_out, html_renderer(report))
+    if md_out is not None:
+        _write_text(md_out, md)
+    if json_out is not None:
+        _write_text(json_out, report.model_dump_json(indent=2) + "\n")
+    if not passed:
+        raise typer.Exit(code=1)
+
+
 def _load_prompt_file(path: Path | None, *, max_bytes: int = DEFAULT_MAX_YAML_BYTES) -> str:
     if path is None:
         return DEFAULT_TRIAGE_SYSTEM_INSTRUCTION
-    resolved = path.resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"System prompt file not found: {resolved}")
-    size = resolved.stat().st_size
-    if size > max_bytes:
-        raise ValueError(
-            f"System prompt file '{resolved.name}' ({size} bytes) exceeds limit ({max_bytes} bytes)."
-        )
-    return resolved.read_text(encoding="utf-8").strip()
+    return read_bounded_text(path, max_bytes=max_bytes, label="System prompt file").strip()
 
 
 def _build_judge(
@@ -121,7 +192,7 @@ def info() -> None:
     try:
         ver = pkg_version("evallab")
     except PackageNotFoundError:
-        ver = "0.1.2"
+        ver = "unknown"
     typer.echo(f"evallab {ver} — statistical regression gating & judge calibration")
     typer.echo("Commands: run, gate, label, probe-bias, score-judge, calibrate, info")
 
@@ -136,7 +207,7 @@ def run(
         help="Optional candidate model ID; when set, runs both and gates baseline vs. candidate.",
     ),
     out: Path | None = typer.Option(
-        None, "--out", "-o", help="Output JSONL path (single-target mode)."
+        None, "--out", "-o", help="Output JSONL path (single-target mode only)."
     ),
     out_dir: Path | None = typer.Option(
         None, "--out-dir", help="Output directory for baseline.jsonl / candidate.jsonl."
@@ -155,11 +226,7 @@ def run(
     ),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Suppress stderr progress lines."),
     limit: int | None = typer.Option(None, "--limit", min=1, help="Run only first N cases."),
-    judge: str = typer.Option(
-        "none",
-        "--judge",
-        help="Judge backend: none, mock, gemini-decision-2, gemini-helium, gemini-4-neon.",
-    ),
+    judge: str = typer.Option("none", "--judge", help=_RUN_JUDGE_HELP),
     vertexai: bool = typer.Option(
         True, "--vertexai/--api-key", help="Use Vertex AI ADC (default) or GEMINI_API_KEY."
     ),
@@ -175,7 +242,18 @@ def run(
     json_out: Path | None = typer.Option(None, "--json", help="Write Gate JSON report (A/B mode)."),
 ) -> None:
     """Execute an EvalCase suite against Gemini (or mock) and emit EvalRecord JSONL."""
+    ab_mode = candidate_model is not None or candidate_system_prompt is not None
     try:
+        if ab_mode and out is not None:
+            raise ValueError(
+                "--out is only valid in single-target mode; use --out-dir in A/B mode."
+            )
+        if not ab_mode and any(opt is not None for opt in (gate_config, html_out, md_out, json_out)):
+            raise ValueError(
+                "--config, --html, --md, and --json require A/B mode "
+                "(pass --candidate-model or --candidate-system-prompt)."
+            )
+
         cases = load_jsonl(suite, EvalCase)
         if limit is not None:
             cases = cases[:limit]
@@ -205,15 +283,16 @@ def run(
         def _make_progress(label: str):
             if quiet:
                 return None
+            safe_label = sanitize_terminal_text(label)
 
             def _cb(done: int, total: int, rec: EvalRecord) -> None:
                 status = "PASS" if rec.passed else "FAIL"
                 lat = f", {rec.latency_ms:.0f}ms" if rec.latency_ms is not None else ""
-                typer.echo(f"[{done}/{total}] {label} {rec.case_id} ({status}{lat})", err=True)
+                safe_case = sanitize_terminal_text(rec.case_id)
+                typer.echo(f"[{done}/{total}] {safe_label} {safe_case} ({status}{lat})", err=True)
 
             return _cb
 
-        ab_mode = candidate_model is not None or candidate_system_prompt is not None
         if not ab_mode:
             target_out = out or _safe_model_output_path(out_dir or Path("runs"), model)
             records = run_suite(
@@ -225,7 +304,9 @@ def run(
                 on_progress=_make_progress(model),
             )
             written = write_jsonl(target_out, records)
-            typer.echo(f"Wrote {len(records)} EvalRecord trials for {model} -> {written}")
+            typer.echo(
+                f"Wrote {len(records)} EvalRecord trials for {sanitize_terminal_text(model)} -> {written}"
+            )
             return
 
         cand_m = candidate_model or model
@@ -251,21 +332,20 @@ def run(
 
         gate_cfg = load_yaml_config(gate_config, GateConfig) if gate_config else GateConfig()
         report = run_gate(base_records, cand_records, gate_cfg)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
-        raise typer.Exit(code=2) from exc
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
 
-    md = render_gate_markdown(report)
-    typer.echo(md)
-    if html_out is not None:
-        _write_text(html_out, render_gate_html(report))
-    if md_out is not None:
-        _write_text(md_out, md)
-    if json_out is not None:
-        _write_text(json_out, report.model_dump_json(indent=2) + "\n")
-
-    if report.verdict != "SHIP":
-        raise typer.Exit(code=1)
+    _emit_report(
+        render_gate_markdown(report),
+        render_gate_html,
+        report,
+        html_out=html_out,
+        md_out=md_out,
+        json_out=json_out,
+        passed=report.verdict == "SHIP",
+    )
 
 
 @app.command()
@@ -295,7 +375,7 @@ def label(
 ) -> None:
     """Fast blinded terminal labeling CLI writing human CalibrationSample JSONL."""
     try:
-        records_by_source = [(str(p), load_jsonl(p, EvalRecord)) for p in inputs]
+        records_by_source = [(str(p.resolve()), load_jsonl(p, EvalRecord)) for p in inputs]
         suite_cases = load_jsonl(suite, EvalCase) if suite is not None else None
         already = load_labeled_keys(out) if resume else set()
         queue = build_blinded_queue(
@@ -305,9 +385,10 @@ def label(
             already_labeled_keys=already,
             limit=limit,
         )
-    except (FileNotFoundError, ValueError) as exc:
-        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
-        raise typer.Exit(code=2) from exc
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
 
     if not queue:
         typer.echo(f"No unlabeled items remaining (already labeled: {len(already)}).")
@@ -331,11 +412,7 @@ def probe_bias(
         "-o",
         help="Output PairwiseFlipSample JSONL (feeds `evallab calibrate --flips`).",
     ),
-    judge: str = typer.Option(
-        "gemini-decision-2",
-        "--judge",
-        help="Pairwise judge backend: gemini-decision-2, gemini-helium, gemini-4-neon, mock, mock-biased.",
-    ),
+    judge: str = typer.Option("gemini-decision-2", "--judge", help=_PAIRWISE_JUDGE_HELP),
     suite: Path | None = typer.Option(
         None, "--suite", "-s", help="Optional EvalCase suite JSONL for prompt/rubric fallback."
     ),
@@ -358,14 +435,10 @@ def probe_bias(
             raise ValueError("probe-bias requires a judge (e.g. gemini-decision-2 or mock).")
 
         def _on_prog(done: int, total: int, sample: PairwiseFlipSample) -> None:
-            flipped = (
-                sample.winner_ab != "tie"
-                and sample.winner_ba != "tie"
-                and sample.winner_ab != sample.winner_ba
-            )
-            tag = "FLIP" if flipped else "stable"
+            tag = "FLIP" if sample.is_flip else "stable"
+            safe_case = sanitize_terminal_text(sample.case_id)
             typer.echo(
-                f"[{done}/{total}] {sample.case_id}: AB={sample.winner_ab} BA={sample.winner_ba} ({tag})",
+                f"[{done}/{total}] {safe_case}: AB={sample.winner_ab} BA={sample.winner_ba} ({tag})",
                 err=True,
             )
 
@@ -379,12 +452,14 @@ def probe_bias(
             on_progress=None if quiet else _on_prog,
         )
         written = write_jsonl(out, summary.samples)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
-        raise typer.Exit(code=2) from exc
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
 
+    safe_model = sanitize_terminal_text(judge_impl.model)
     typer.echo(
-        f"# evallab Position-Bias Probe — `{judge_impl.model}`\n\n"
+        f"# evallab Position-Bias Probe — `{safe_model}`\n\n"
         f"- **Probes:** {summary.probe_count}\n"
         f"- **Flips / Flip Rate:** {summary.flip_count} / {summary.flip_rate:.1%} "
         f"(primacy={summary.primacy_flips}, recency={summary.recency_flips}, ties={summary.tie_pairs})\n"
@@ -397,11 +472,7 @@ def score_judge(
     labels: Path = typer.Argument(
         ..., help="Human-labeled CalibrationSample JSONL (e.g. produced by `evallab label`)."
     ),
-    judge: str = typer.Option(
-        "gemini-decision-2",
-        "--judge",
-        help="Judge backend: gemini-decision-2, gemini-helium, gemini-4-neon, mock.",
-    ),
+    judge: str = typer.Option("gemini-decision-2", "--judge", help=_SCORE_JUDGE_HELP),
     out: Path = typer.Option(
         Path("reports/scored_labels.jsonl"),
         "--out",
@@ -417,14 +488,20 @@ def score_judge(
         False, "--calibrate", help="Immediately run `evallab calibrate` on the scored output."
     ),
     flips: Path | None = typer.Option(
-        None, "--flips", help="Optional PairwiseFlipSample JSONL when --calibrate is set."
+        None, "--flips", help="Optional PairwiseFlipSample JSONL (requires --calibrate)."
     ),
     config: Path | None = typer.Option(
-        None, "--config", "-c", help="Optional YAML CalibrationConfig when --calibrate is set."
+        None, "--config", "-c", help="Optional YAML CalibrationConfig (requires --calibrate)."
     ),
-    html_out: Path | None = typer.Option(None, "--html", help="Write Calibration HTML report."),
-    md_out: Path | None = typer.Option(None, "--md", help="Write Calibration Markdown report."),
-    json_out: Path | None = typer.Option(None, "--json", help="Write Calibration JSON report."),
+    html_out: Path | None = typer.Option(
+        None, "--html", help="Write Calibration HTML report (requires --calibrate)."
+    ),
+    md_out: Path | None = typer.Option(
+        None, "--md", help="Write Calibration Markdown report (requires --calibrate)."
+    ),
+    json_out: Path | None = typer.Option(
+        None, "--json", help="Write Calibration JSON report (requires --calibrate)."
+    ),
     vertexai: bool = typer.Option(
         True, "--vertexai/--api-key", help="Use Vertex AI ADC (default) or GEMINI_API_KEY."
     ),
@@ -433,16 +510,23 @@ def score_judge(
 ) -> None:
     """Re-score one human-labeled set with any Gemini judge for multi-judge calibration."""
     try:
+        if not run_cal and any(opt is not None for opt in (flips, config, html_out, md_out, json_out)):
+            raise ValueError(
+                "--flips, --config, --html, --md, and --json require --calibrate."
+            )
+
         samples = load_jsonl(labels, CalibrationSample)
         suite_cases = load_jsonl(suite, EvalCase) if suite is not None else None
         judge_impl = _build_judge(judge, vertexai=vertexai, project=project, location=location)
         if judge_impl is None:
             raise ValueError("score-judge requires a judge (e.g. gemini-decision-2 or gemini-helium).")
+        safe_model = sanitize_terminal_text(judge_impl.model)
 
         def _on_prog(done: int, total: int, s: CalibrationSample) -> None:
             match = "OK" if s.human_pass == s.judge_pass else "MISMATCH"
+            safe_case = sanitize_terminal_text(s.case_id)
             typer.echo(
-                f"[{done}/{total}] {judge_impl.model} {s.case_id} "
+                f"[{done}/{total}] {safe_model} {safe_case} "
                 f"(human={s.human_pass}, judge={s.judge_pass}, {match})",
                 err=True,
             )
@@ -456,28 +540,27 @@ def score_judge(
         )
         written = write_jsonl(out, scored)
 
-        if not run_cal and html_out is None and md_out is None and json_out is None:
-            typer.echo(f"Scored {len(scored)} samples with {judge_impl.model} -> {written}")
+        if not run_cal:
+            typer.echo(f"Scored {len(scored)} samples with {safe_model} -> {written}")
             return
 
         flip_samples = load_jsonl(flips, PairwiseFlipSample) if flips else None
         cal_cfg = load_yaml_config(config, CalibrationConfig) if config else CalibrationConfig()
         report = run_calibrate(scored, pairwise_flips=flip_samples, config=cal_cfg)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
-        raise typer.Exit(code=2) from exc
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
 
-    md = render_calibration_markdown(report)
-    typer.echo(md)
-    if html_out is not None:
-        _write_text(html_out, render_calibration_html(report))
-    if md_out is not None:
-        _write_text(md_out, md)
-    if json_out is not None:
-        _write_text(json_out, report.model_dump_json(indent=2) + "\n")
-
-    if not report.calibrated:
-        raise typer.Exit(code=1)
+    _emit_report(
+        render_calibration_markdown(report),
+        render_calibration_html,
+        report,
+        html_out=html_out,
+        md_out=md_out,
+        json_out=json_out,
+        passed=report.calibrated,
+    )
 
 
 @app.command()
@@ -495,21 +578,20 @@ def gate(
         cand_records = load_jsonl(candidate, EvalRecord)
         gate_cfg = load_yaml_config(config, GateConfig) if config else GateConfig()
         report = run_gate(base_records, cand_records, gate_cfg)
-    except (FileNotFoundError, ValueError) as exc:
-        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
-        raise typer.Exit(code=2) from exc
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
 
-    md = render_gate_markdown(report)
-    typer.echo(md)
-    if html_out is not None:
-        _write_text(html_out, render_gate_html(report))
-    if md_out is not None:
-        _write_text(md_out, md)
-    if json_out is not None:
-        _write_text(json_out, report.model_dump_json(indent=2) + "\n")
-
-    if report.verdict != "SHIP":
-        raise typer.Exit(code=1)
+    _emit_report(
+        render_gate_markdown(report),
+        render_gate_html,
+        report,
+        html_out=html_out,
+        md_out=md_out,
+        json_out=json_out,
+        passed=report.verdict == "SHIP",
+    )
 
 
 @app.command()
@@ -531,18 +613,17 @@ def calibrate(
         flip_samples = load_jsonl(flips, PairwiseFlipSample) if flips else None
         cal_cfg = load_yaml_config(config, CalibrationConfig) if config else CalibrationConfig()
         report = run_calibrate(samples, pairwise_flips=flip_samples, config=cal_cfg)
-    except (FileNotFoundError, ValueError) as exc:
-        typer.echo(f"Error: {_redact_secrets(str(exc))}", err=True)
-        raise typer.Exit(code=2) from exc
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        _fail_cli(exc)
 
-    md = render_calibration_markdown(report)
-    typer.echo(md)
-    if html_out is not None:
-        _write_text(html_out, render_calibration_html(report))
-    if md_out is not None:
-        _write_text(md_out, md)
-    if json_out is not None:
-        _write_text(json_out, report.model_dump_json(indent=2) + "\n")
-
-    if not report.calibrated:
-        raise typer.Exit(code=1)
+    _emit_report(
+        render_calibration_markdown(report),
+        render_calibration_html,
+        report,
+        html_out=html_out,
+        md_out=md_out,
+        json_out=json_out,
+        passed=report.calibrated,
+    )

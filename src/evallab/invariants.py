@@ -48,16 +48,13 @@ def evaluate_record(
 
     Under strict conjunction, any single invariant failure or ungrounded receipt
     citation vetoes the run regardless of its upstream judge score.
+    Note: `required_tools` and `cited_receipt_ids` require receipts with `ok=True`,
+    whereas `forbidden_tools` flags any matching receipt regardless of `ok`.
     """
     violations: list[str] = []
     receipt_vetoed = False
 
-    needs_json = (
-        record.require_valid_json
-        or bool(record.expected_json_keys)
-        or bool(record.expected_json_types)
-    )
-    if needs_json:
+    if record.has_schema_contract:
         try:
             parsed = json.loads(record.output_text)
         except (ValueError, TypeError):

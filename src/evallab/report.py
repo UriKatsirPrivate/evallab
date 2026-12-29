@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import html
 
+from evallab._utils import sanitize_terminal_text
 from evallab.schemas import CalibrationReport, GateReport
+
+_BASE_HTML_CSS = (
+    "body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;"
+    "margin:2rem auto;padding:0 1rem;color:#111827}"
+    ".badge{display:inline-block;padding:.25rem .75rem;border-radius:999px;color:#fff;font-weight:700}"
+    ".card{border:1px solid #e5e7eb;border-radius:8px;padding:.75rem}"
+    "th{background:#f9fafb}"
+)
 
 
 def _e(value: object) -> str:
@@ -13,11 +22,32 @@ def _e(value: object) -> str:
 
 
 def _md(value: object) -> str:
-    """Escape untrusted values for safe interpolation into Markdown tables/bullets."""
-    s = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    for ch, repl in (("\\", "\\\\"), ("|", "\\|"), ("`", "\\`"), ("<", "&lt;"), (">", "&gt;"), ("[", "\\["), ("]", "\\]")):
+    """Strip terminal control/ANSI codes and escape untrusted values for Markdown tables/bullets."""
+    s = sanitize_terminal_text(str(value)).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    for ch, repl in (
+        ("\\", "\\\\"),
+        ("|", "\\|"),
+        ("`", "\\`"),
+        ("<", "&lt;"),
+        (">", "&gt;"),
+        ("[", "\\["),
+        ("]", "\\]"),
+    ):
         s = s.replace(ch, repl)
     return s
+
+
+def _wrap_html_page(title: str, body: str, *, extra_css: str = "") -> str:
+    """Wrap rendered HTML body in a self-contained CSP-hardened document."""
+    return (
+        '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">\n'
+        f"<title>{_e(title)}</title>\n"
+        f"<style>{_BASE_HTML_CSS}{extra_css}</style>\n"
+        "</head>\n<body>\n"
+        f"{body}"
+        "</body>\n</html>\n"
+    )
 
 
 def _fmt_latency_pair(base_ms: float | None, cand_ms: float | None) -> str:
@@ -52,6 +82,7 @@ def _fmt_latency_summary(report: GateReport) -> str:
 
 
 def render_gate_markdown(report: GateReport) -> str:
+    """Render a GateReport as ANSI- and Markdown-escaped GitHub-flavored Markdown."""
     lines = [
         f"# evallab Regression Gate — {report.verdict}",
         "",
@@ -126,6 +157,7 @@ def render_gate_markdown(report: GateReport) -> str:
 
 
 def render_gate_html(report: GateReport) -> str:
+    """Render a GateReport as a self-contained HTML document with CSP and HTML escaping."""
     badge_bg = "#166534" if report.verdict == "SHIP" else "#991b1b"
     reason_items = "".join(f"<li>{_e(r)}</li>" for r in report.reasons)
     rows = "".join(
@@ -177,35 +209,33 @@ def render_gate_html(report: GateReport) -> str:
             f"</tr></thead><tbody>{t_rows}</tbody></table>\n"
         )
 
-    return (
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n"
-        f"<title>evallab Gate — {_e(report.verdict)}</title>\n"
-        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111827}"
-        ".badge{display:inline-block;padding:.25rem .75rem;border-radius:999px;color:#fff;font-weight:700}"
+    extra_css = (
         ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:1rem 0}"
-        ".card{border:1px solid #e5e7eb;border-radius:8px;padding:.75rem}"
-        "table{width:100%;border-collapse:collapse;margin-top:1rem}th,td{border-bottom:1px solid #e5e7eb;padding:.5rem;text-align:left}"
-        "th{background:#f9fafb}</style>\n</head>\n<body>\n"
-        f"<h1>evallab Regression Gate <span class=\"badge\" style=\"background:{badge_bg}\">{_e(report.verdict)}</span></h1>\n"
-        "<div class=\"grid\">"
-        f"<div class=\"card\"><strong>Pass Rate</strong><div>{_e(f'{report.baseline_pass_rate:.1%} → {report.candidate_pass_rate:.1%}')}</div></div>"
-        f"<div class=\"card\"><strong>Delta (Cluster CI)</strong><div>{_e(f'{report.delta_pass_rate:+.1%} [{report.ci_low:+.1%}, {report.ci_high:+.1%}]')}</div></div>"
-        f"<div class=\"card\"><strong>Exact McNemar</strong><div>{_e(f'{report.mcnemar_b_improved}↑ / {report.mcnemar_c_regressed}↓ (p={report.mcnemar_p_value:.4f})')}</div></div>"
-        f"<div class=\"card\"><strong>Hard / Receipt Vetoes</strong><div>{_e(f'{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}')}</div></div>"
-        f"<div class=\"card\"><strong>Schema / Tool Breakages</strong><div>{_e(f'{report.schema_breakage_count} / {report.tool_call_breakage_count}')}</div></div>"
-        f"<div class=\"card\"><strong>Latency (mean / p95)</strong><div>{_e(_fmt_latency_summary(report))}</div></div>"
+        "table{width:100%;border-collapse:collapse;margin-top:1rem}"
+        "th,td{border-bottom:1px solid #e5e7eb;padding:.5rem;text-align:left}"
+    )
+    body = (
+        f'<h1>evallab Regression Gate <span class="badge" style="background:{badge_bg}">{_e(report.verdict)}</span></h1>\n'
+        '<div class="grid">'
+        f'<div class="card"><strong>Pass Rate</strong><div>{_e(f"{report.baseline_pass_rate:.1%} → {report.candidate_pass_rate:.1%}")}</div></div>'
+        f'<div class="card"><strong>Delta (Cluster CI)</strong><div>{_e(f"{report.delta_pass_rate:+.1%} [{report.ci_low:+.1%}, {report.ci_high:+.1%}]")}</div></div>'
+        f'<div class="card"><strong>Exact McNemar</strong><div>{_e(f"{report.mcnemar_b_improved}↑ / {report.mcnemar_c_regressed}↓ (p={report.mcnemar_p_value:.4f})")}</div></div>'
+        f'<div class="card"><strong>Hard / Receipt Vetoes</strong><div>{_e(f"{report.candidate_hard_invariant_failures} / {report.candidate_receipt_vetoes}")}</div></div>'
+        f'<div class="card"><strong>Schema / Tool Breakages</strong><div>{_e(f"{report.schema_breakage_count} / {report.tool_call_breakage_count}")}</div></div>'
+        f'<div class="card"><strong>Latency (mean / p95)</strong><div>{_e(_fmt_latency_summary(report))}</div></div>'
         "</div>\n"
         f"<h2>Reasons</h2><ul>{reason_items}</ul>\n"
         f"{schema_section}"
         f"{tool_section}"
         "<h2>Case Breakdown</h2><table><thead><tr>"
         "<th>Case</th><th>Group</th><th>Base</th><th>Cand</th><th>Latency</th><th>Direction</th><th>Violations</th>"
-        f"</tr></thead><tbody>{rows}</tbody></table>\n</body>\n</html>\n"
+        f"</tr></thead><tbody>{rows}</tbody></table>\n"
     )
+    return _wrap_html_page(f"evallab Gate — {report.verdict}", body, extra_css=extra_css)
 
 
 def render_calibration_markdown(report: CalibrationReport) -> str:
+    """Render a CalibrationReport as ANSI- and Markdown-escaped GitHub-flavored Markdown."""
     status = "CALIBRATED" if report.calibrated else "UNCALIBRATED"
     rg = f"{report.rogan_gladen_pass_rate:.1%}" if report.rogan_gladen_pass_rate is not None else "n/a"
     ece = f"{report.ece:.3f}" if report.ece is not None else "n/a"
@@ -242,6 +272,7 @@ def render_calibration_markdown(report: CalibrationReport) -> str:
 
 
 def render_calibration_html(report: CalibrationReport) -> str:
+    """Render a CalibrationReport as a self-contained HTML document with CSP and HTML escaping."""
     status = "CALIBRATED" if report.calibrated else "UNCALIBRATED"
     badge_bg = "#166534" if report.calibrated else "#991b1b"
     rg = f"{report.rogan_gladen_pass_rate:.1%}" if report.rogan_gladen_pass_rate is not None else "n/a"
@@ -249,26 +280,23 @@ def render_calibration_html(report: CalibrationReport) -> str:
     pos = f"{report.position_flip_rate:.1%}" if report.position_flip_rate is not None else "n/a"
     verb = f"{report.verbosity_bias_ratio:.2f}×" if report.verbosity_bias_ratio is not None else "n/a"
     reason_items = "".join(f"<li>{_e(r)}</li>" for r in report.reasons)
-    return (
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n"
-        f"<title>evallab Calibration — {_e(status)}</title>\n"
-        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#111827}"
-        ".badge{display:inline-block;padding:.25rem .75rem;border-radius:999px;color:#fff;font-weight:700}"
+    extra_css = (
         ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.75rem;margin:1rem 0}"
-        ".card{border:1px solid #e5e7eb;border-radius:8px;padding:.75rem}"
-        "table{border-collapse:collapse;margin-top:1rem}th,td{border:1px solid #e5e7eb;padding:.5rem .9rem;text-align:center}"
-        "th{background:#f9fafb}</style>\n</head>\n<body>\n"
-        f"<h1>evallab Judge Calibration <span class=\"badge\" style=\"background:{badge_bg}\">{_e(status)}</span></h1>\n"
+        "table{border-collapse:collapse;margin-top:1rem}"
+        "th,td{border:1px solid #e5e7eb;padding:.5rem .9rem;text-align:center}"
+    )
+    body = (
+        f'<h1>evallab Judge Calibration <span class="badge" style="background:{badge_bg}">{_e(status)}</span></h1>\n'
         f"<p><strong>Judge:</strong> <code>{_e(report.judge_model)}</code> · <strong>Samples:</strong> {_e(report.sample_count)}</p>\n"
-        "<div class=\"grid\">"
-        f"<div class=\"card\"><strong>Cohen's κ</strong><div>{_e(f'{report.cohens_kappa:.3f}')}</div></div>"
-        f"<div class=\"card\"><strong>FPR / FNR</strong><div>{_e(f'{report.fpr:.1%} / {report.fnr:.1%}')}</div></div>"
-        f"<div class=\"card\"><strong>Human / Raw / R-G Rate</strong><div>{_e(f'{report.human_pass_rate:.1%} / {report.raw_judge_pass_rate:.1%} / {rg}')}</div></div>"
-        f"<div class=\"card\"><strong>ECE / Pos Flip / Verbosity</strong><div>{_e(f'{ece} / {pos} / {verb}')}</div></div>"
+        '<div class="grid">'
+        f'<div class="card"><strong>Cohen\'s κ</strong><div>{_e(f"{report.cohens_kappa:.3f}")}</div></div>'
+        f'<div class="card"><strong>FPR / FNR</strong><div>{_e(f"{report.fpr:.1%} / {report.fnr:.1%}")}</div></div>'
+        f'<div class="card"><strong>Human / Raw / R-G Rate</strong><div>{_e(f"{report.human_pass_rate:.1%} / {report.raw_judge_pass_rate:.1%} / {rg}")}</div></div>'
+        f'<div class="card"><strong>ECE / Pos Flip / Verbosity</strong><div>{_e(f"{ece} / {pos} / {verb}")}</div></div>'
         "</div>\n"
         "<h2>Confusion Matrix</h2><table><thead><tr><th></th><th>Judge PASS</th><th>Judge FAIL</th></tr></thead>"
         f"<tbody><tr><th>Human PASS</th><td>{_e(report.tp)}</td><td>{_e(report.fn)}</td></tr>"
         f"<tr><th>Human FAIL</th><td>{_e(report.fp)}</td><td>{_e(report.tn)}</td></tr></tbody></table>\n"
-        f"<h2>Reasons</h2><ul>{reason_items}</ul>\n</body>\n</html>\n"
+        f"<h2>Reasons</h2><ul>{reason_items}</ul>\n"
     )
+    return _wrap_html_page(f"evallab Calibration — {status}", body, extra_css=extra_css)

@@ -2,30 +2,20 @@
 
 from __future__ import annotations
 
-import json
-import random
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
+import json
 from pathlib import Path
+import random
 from typing import Any
 
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-
-
-def _sanitize_terminal_text(text: str) -> str:
-    """Strip ANSI/OSC escape sequences and C0/C1 control chars (preserving \\n and \\t)."""
-    cleaned = _ANSI_OSC_RE.sub("", text)
-    cleaned = _ANSI_CSI_RE.sub("", cleaned)
-    cleaned = _ANSI_ESC_RE.sub("", cleaned)
-    return _CONTROL_RE.sub("", cleaned)
-
+from evallab._utils import sanitize_terminal_text
 from evallab.invariants import evaluate_record
 from evallab.io import load_jsonl
 from evallab.schemas import CalibrationSample, EvalCase, EvalRecord
+
+_sanitize_terminal_text = sanitize_terminal_text
 
 
 @dataclass(frozen=True)
@@ -43,6 +33,11 @@ class BlindedItem:
     source_label: str
 
 
+def _stable_source_id(source_label: str) -> str:
+    """Derive a blinded, position-independent source digest for stable resume keys."""
+    return hashlib.sha256(source_label.encode("utf-8")).hexdigest()[:12]
+
+
 def build_blinded_queue(
     records_by_source: list[tuple[str, list[EvalRecord]]],
     *,
@@ -56,9 +51,10 @@ def build_blinded_queue(
     skip = already_labeled_keys or set()
     items: list[BlindedItem] = []
 
-    for src_idx, (source_label, records) in enumerate(records_by_source):
+    for source_label, records in records_by_source:
+        src_id = _stable_source_id(source_label)
         for rec_idx, rec in enumerate(records):
-            sample_key = f"{src_idx}:{rec.case_id}:r{rec.run_index}:{rec_idx}"
+            sample_key = f"{src_id}:{rec.case_id}:r{rec.run_index}:{rec_idx}"
             if sample_key in skip:
                 continue
             suite_case = case_map.get(rec.case_id)
@@ -98,25 +94,26 @@ def _pretty_output(text: str) -> str:
 
 
 def _format_card(item: BlindedItem, index: int, total: int, *, show_invariants: bool) -> str:
-    safe_case = _sanitize_terminal_text(item.case_id)
-    safe_persona = _sanitize_terminal_text(item.persona)
+    safe_case = sanitize_terminal_text(item.case_id)
+    safe_persona = sanitize_terminal_text(item.persona)
     lines = [
         "=" * 72,
         f"[{index}/{total}] case={safe_case}  persona={safe_persona}  (model & judge hidden)",
         "-" * 72,
     ]
     if item.prompt:
-        lines.append(f"PROMPT:\n{_sanitize_terminal_text(item.prompt)}\n")
+        lines.append(f"PROMPT:\n{sanitize_terminal_text(item.prompt)}\n")
     if item.rubric:
-        lines.append(f"RUBRIC:\n{_sanitize_terminal_text(item.rubric)}\n")
+        lines.append(f"RUBRIC:\n{sanitize_terminal_text(item.rubric)}\n")
     if show_invariants:
         inv_status = (
             "PASS (no invariant/receipt violations)"
             if not item.invariant_violations
-            else "VIOLATIONS: " + ", ".join(_sanitize_terminal_text(v) for v in item.invariant_violations)
+            else "VIOLATIONS: "
+            + ", ".join(sanitize_terminal_text(v) for v in item.invariant_violations)
         )
         lines.append(f"DETERMINISTIC CHECKS: {inv_status}\n")
-    lines.append(f"OUTPUT:\n{_sanitize_terminal_text(_pretty_output(item.output_text))}")
+    lines.append(f"OUTPUT:\n{sanitize_terminal_text(_pretty_output(item.output_text))}")
     lines.append("-" * 72)
     return "\n".join(lines)
 
@@ -125,7 +122,7 @@ def _to_calibration_sample(item: BlindedItem, *, human_pass: bool) -> Calibratio
     rec = item.record
     judge_model = str(rec.metadata.get("judge_model") or "unjudged")
     raw_prob = rec.metadata.get("judge_probability")
-    judge_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) else None
+    judge_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool) else None
     tokens = rec.output_tokens
     if tokens is None and rec.output_text:
         tokens = max(1, len(rec.output_text) // 4)

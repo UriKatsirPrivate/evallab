@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
+import os
 from pathlib import Path
+import re
+import stat
 from typing import Any, TypeVar
 
 import yaml
@@ -24,12 +28,50 @@ class _NoAliasSafeLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
-def _check_file_size(resolved: Path, max_bytes: int, label: str) -> None:
-    size = resolved.stat().st_size
-    if size > max_bytes:
-        raise ValueError(
-            f"{label} '{resolved.name}' ({size} bytes) exceeds size limit ({max_bytes} bytes)."
-        )
+def safe_slug(name: str, *, fallback: str = "report") -> str:
+    """Convert an arbitrary identifier into a filesystem-safe filename stem."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
+    return slug or fallback
+
+
+def safe_child_path(base_dir: Path, filename: str) -> Path:
+    """Resolve filename inside base_dir and reject path traversal escapes."""
+    root = base_dir.resolve()
+    target = (root / filename).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"Refusing to write outside target directory: {filename}")
+    return target
+
+
+def read_bounded_text(
+    path: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_YAML_BYTES,
+    label: str = "File",
+) -> str:
+    """Open a regular file and read UTF-8 text while enforcing a strict byte ceiling."""
+    resolved = path.resolve()
+    try:
+        fh = resolved.open("rb")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{label} not found: {resolved}") from exc
+    except IsADirectoryError as exc:
+        raise FileNotFoundError(f"{label} is a directory, not a file: {resolved}") from exc
+
+    with fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} '{resolved.name}' is not a regular file.")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"{label} '{resolved.name}' ({st.st_size} bytes) exceeds size limit ({max_bytes} bytes)."
+            )
+        raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(
+                f"{label} '{resolved.name}' exceeds size limit ({max_bytes} bytes)."
+            )
+    return raw.decode("utf-8")
 
 
 def load_jsonl(
@@ -40,14 +82,30 @@ def load_jsonl(
 ) -> list[T]:
     """Load and validate newline-delimited JSON records into Pydantic models."""
     resolved = path.resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Input file not found: {resolved}")
-    _check_file_size(resolved, max_bytes, "JSONL file")
+    try:
+        fh = resolved.open("rb")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Input file not found: {resolved}") from exc
+    except IsADirectoryError as exc:
+        raise FileNotFoundError(f"Input file not found: {resolved}") from exc
 
     items: list[T] = []
-    with resolved.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            line = raw_line.strip()
+    bytes_read = 0
+    with fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"JSONL file '{resolved.name}' is not a regular file.")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"JSONL file '{resolved.name}' ({st.st_size} bytes) exceeds size limit ({max_bytes} bytes)."
+            )
+        for line_no, raw_bytes in enumerate(fh, start=1):
+            bytes_read += len(raw_bytes)
+            if bytes_read > max_bytes:
+                raise ValueError(
+                    f"JSONL file '{resolved.name}' exceeds size limit ({max_bytes} bytes)."
+                )
+            line = raw_bytes.decode("utf-8").strip()
             if not line:
                 continue
             try:
@@ -58,7 +116,7 @@ def load_jsonl(
     return items
 
 
-def write_jsonl(path: Path, items: list[BaseModel]) -> Path:
+def write_jsonl(path: Path, items: Sequence[BaseModel]) -> Path:
     """Serialize Pydantic models as newline-delimited JSON."""
     resolved = path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -76,11 +134,12 @@ def load_yaml_config(
 ) -> T:
     """Safely load a size-bounded YAML config without alias expansion."""
     resolved = path.resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"Config file not found: {resolved}")
-    _check_file_size(resolved, max_bytes, "YAML config")
-    with resolved.open("r", encoding="utf-8") as fh:
-        data = yaml.load(fh, Loader=_NoAliasSafeLoader) or {}
+    content = read_bounded_text(resolved, max_bytes=max_bytes, label="YAML config")
+    try:
+        raw = yaml.load(content, Loader=_NoAliasSafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {resolved}: {exc}") from exc
+    data = {} if raw is None else raw
     if not isinstance(data, dict):
         raise ValueError(f"Expected YAML mapping in {resolved}.")
     return model_cls.model_validate(data)

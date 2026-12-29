@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from dataclasses import dataclass, field
 import math
 import random
-from collections import defaultdict
 
 from evallab.invariants import evaluate_record, is_schema_violation
 from evallab.schemas import (
@@ -18,12 +19,20 @@ from evallab.schemas import (
 
 
 def exact_mcnemar_p_value(b_improved: int, c_regressed: int) -> float:
-    """Exact two-sided binomial McNemar p-value on discordant case pairs."""
+    """Exact two-sided binomial McNemar p-value on discordant case pairs.
+
+    Computed in log-space via ``math.lgamma`` so arbitrary ``n`` never overflows IEEE 754 float.
+    """
     n = b_improved + c_regressed
     if n == 0:
         return 1.0
     k = min(b_improved, c_regressed)
-    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2**n)
+    log_n_fact = math.lgamma(n + 1)
+    log_two_n = n * math.log(2.0)
+    tail = sum(
+        math.exp(log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_two_n)
+        for i in range(k + 1)
+    )
     return min(1.0, 2.0 * tail)
 
 
@@ -51,15 +60,16 @@ def _cluster_bootstrap_delta_ci(
     if not cluster_deltas:
         return 0.0, 0.0
     rng = random.Random(seed)
-    n_clusters = len(cluster_deltas)
+    cluster_stats = [(sum(c), len(c)) for c in cluster_deltas]
+    n_clusters = len(cluster_stats)
     means: list[float] = []
     for _ in range(samples):
         total = 0.0
         count = 0
         for _ in range(n_clusters):
-            cluster = cluster_deltas[rng.randrange(n_clusters)]
-            total += sum(cluster)
-            count += len(cluster)
+            c_sum, c_len = cluster_stats[rng.randrange(n_clusters)]
+            total += c_sum
+            count += c_len
         means.append(total / count if count else 0.0)
     means.sort()
     low_idx = max(0, min(samples - 1, int(math.floor((alpha / 2.0) * samples))))
@@ -67,230 +77,145 @@ def _cluster_bootstrap_delta_ci(
     return means[low_idx], means[high_idx]
 
 
-def gate(
-    baseline: list[EvalRecord],
-    candidate: list[EvalRecord],
-    config: GateConfig | None = None,
-) -> GateReport:
-    """Compare baseline vs. candidate runs and emit a SHIP or HOLD verdict."""
-    cfg = config or GateConfig()
+@dataclass
+class _CaseEvalStats:
+    outcomes: list[bool] = field(default_factory=list)
+    latencies: list[float] = field(default_factory=list)
+    costs: list[float] = field(default_factory=list)
+    violations: list[str] = field(default_factory=list)
+    schema_violations: set[str] = field(default_factory=set)
+    schema_clean: int = 0
+    invariant_failures: int = 0
+    receipt_vetoes: int = 0
+    has_schema_contract: bool = False
 
-    base_by_case: dict[str, list[EvalRecord]] = defaultdict(list)
-    cand_by_case: dict[str, list[EvalRecord]] = defaultdict(list)
-    for rec in baseline:
-        base_by_case[rec.case_id].append(rec)
-    for rec in candidate:
-        cand_by_case[rec.case_id].append(rec)
+    @property
+    def pass_rate(self) -> float:
+        return sum(self.outcomes) / len(self.outcomes)
 
-    common_cases = sorted(set(base_by_case) & set(cand_by_case))
-    if not common_cases:
-        raise ValueError("No overlapping case_id entries between baseline and candidate.")
+    @property
+    def valid_json_rate(self) -> float:
+        return self.schema_clean / len(self.outcomes)
 
-    case_comparisons: list[CaseComparison] = []
-    schema_breakages: list[SchemaBreakageDiff] = []
-    tool_call_breakages: list[ToolCallBreakageDiff] = []
-    clusters: dict[str, list[float]] = defaultdict(list)
 
-    b_improved = 0
-    c_regressed = 0
-    cand_invariant_failures = 0
-    cand_receipt_vetoes = 0
-
-    base_costs: list[float] = []
-    cand_costs: list[float] = []
-    base_latencies: list[float] = []
-    cand_latencies: list[float] = []
-
-    for cid in common_cases:
-        b_recs = sorted(base_by_case[cid], key=lambda r: r.run_index)
-        c_recs = sorted(cand_by_case[cid], key=lambda r: r.run_index)
-        group_id = c_recs[0].cluster_key
-
-        b_outcomes: list[bool] = []
-        b_lats: list[float] = []
-        b_schema_viols: set[str] = set()
-        b_schema_clean = 0
-        has_schema_contract = False
-        for r in b_recs:
-            if r.require_valid_json or r.expected_json_keys or r.expected_json_types:
-                has_schema_contract = True
-            res = evaluate_record(
-                r,
-                strict_conjunction=cfg.strict_conjunction,
-                require_receipt_grounding=cfg.require_receipt_grounding,
-            )
-            b_outcomes.append(res.passed)
-            sv = [v for v in res.violations if is_schema_violation(v)]
-            b_schema_viols.update(sv)
-            if not sv:
-                b_schema_clean += 1
-            if r.cost_usd is not None:
-                base_costs.append(r.cost_usd)
-            if r.latency_ms is not None:
-                base_latencies.append(r.latency_ms)
-                b_lats.append(r.latency_ms)
-
-        c_outcomes: list[bool] = []
-        c_lats: list[float] = []
-        c_violations: list[str] = []
-        c_schema_viols: set[str] = set()
-        c_schema_clean = 0
-        c_vetoes = 0
-        for r in c_recs:
-            if r.require_valid_json or r.expected_json_keys or r.expected_json_types:
-                has_schema_contract = True
-            res = evaluate_record(
-                r,
-                strict_conjunction=cfg.strict_conjunction,
-                require_receipt_grounding=cfg.require_receipt_grounding,
-            )
-            c_outcomes.append(res.passed)
-            if res.violations:
-                cand_invariant_failures += 1
-                c_violations.extend(res.violations)
-            sv = [v for v in res.violations if is_schema_violation(v)]
-            c_schema_viols.update(sv)
-            if not sv:
-                c_schema_clean += 1
-            if res.receipt_vetoed:
-                cand_receipt_vetoes += 1
-                c_vetoes += 1
-            if r.cost_usd is not None:
-                cand_costs.append(r.cost_usd)
-            if r.latency_ms is not None:
-                cand_latencies.append(r.latency_ms)
-                c_lats.append(r.latency_ms)
-
-        b_valid_json_rate = b_schema_clean / len(b_recs)
-        c_valid_json_rate = c_schema_clean / len(c_recs)
-        new_schema_viols = sorted(c_schema_viols - b_schema_viols)
-        if has_schema_contract and (
-            new_schema_viols or c_valid_json_rate < b_valid_json_rate
-        ):
-            schema_breakages.append(
-                SchemaBreakageDiff(
-                    case_id=cid,
-                    group_id=group_id,
-                    baseline_valid_json_rate=round(b_valid_json_rate, 4),
-                    candidate_valid_json_rate=round(c_valid_json_rate, 4),
-                    new_schema_violations=new_schema_viols or sorted(c_schema_viols),
-                )
-            )
-
-        baseline_tools = sorted({rec_t.tool_name for r in b_recs for rec_t in r.receipts if rec_t.ok})
-        candidate_tools = sorted({rec_t.tool_name for r in c_recs for rec_t in r.receipts if rec_t.ok})
-        dropped_tools = sorted(set(baseline_tools) - set(candidate_tools))
-        added_tools = sorted(set(candidate_tools) - set(baseline_tools))
-        missing_req_tools = sorted(
-            {
-                v.removeprefix("missing_required_tool:")
-                for v in c_violations
-                if v.startswith("missing_required_tool:")
-            }
+def _evaluate_case_runs(records: list[EvalRecord], cfg: GateConfig) -> _CaseEvalStats:
+    stats = _CaseEvalStats()
+    for r in records:
+        if r.has_schema_contract:
+            stats.has_schema_contract = True
+        res = evaluate_record(
+            r,
+            strict_conjunction=cfg.strict_conjunction,
+            require_receipt_grounding=cfg.require_receipt_grounding,
         )
-        forbidden_called = sorted(
-            {
-                rec_t.tool_name
-                for r in c_recs
-                for rec_t in r.receipts
-                if rec_t.tool_name in set(r.forbidden_tools)
-            }
-        )
-        failed_tools = sorted(
-            {rec_t.tool_name for r in c_recs for rec_t in r.receipts if not rec_t.ok}
-        )
-        if dropped_tools or missing_req_tools or forbidden_called or failed_tools:
-            tool_call_breakages.append(
-                ToolCallBreakageDiff(
-                    case_id=cid,
-                    group_id=group_id,
-                    baseline_tools=baseline_tools,
-                    candidate_tools=candidate_tools,
-                    dropped_tools=dropped_tools,
-                    added_tools=added_tools,
-                    missing_required_tools=missing_req_tools,
-                    forbidden_tools_called=forbidden_called,
-                    failed_tools=failed_tools,
-                )
-            )
+        stats.outcomes.append(res.passed)
+        if res.violations:
+            stats.invariant_failures += 1
+            stats.violations.extend(res.violations)
+        sv = [v for v in res.violations if is_schema_violation(v)]
+        stats.schema_violations.update(sv)
+        if not sv:
+            stats.schema_clean += 1
+        if res.receipt_vetoed:
+            stats.receipt_vetoes += 1
+        if r.cost_usd is not None:
+            stats.costs.append(r.cost_usd)
+        if r.latency_ms is not None:
+            stats.latencies.append(r.latency_ms)
+    return stats
 
-        b_rate = sum(b_outcomes) / len(b_outcomes)
-        c_rate = sum(c_outcomes) / len(c_outcomes)
-        b_maj = b_rate >= 0.5
-        c_maj = c_rate >= 0.5
 
-        if not b_maj and c_maj:
-            b_improved += 1
-            direction = "improved"
-        elif b_maj and not c_maj:
-            c_regressed += 1
-            direction = "regressed"
-        elif c_rate > b_rate:
-            direction = "improved"
-        elif c_rate < b_rate:
-            direction = "regressed"
-        else:
-            direction = "unchanged"
-
-        clusters[group_id].append(c_rate - b_rate)
-        case_comparisons.append(
-            CaseComparison(
-                case_id=cid,
-                group_id=group_id,
-                baseline_pass_rate=round(b_rate, 4),
-                candidate_pass_rate=round(c_rate, 4),
-                baseline_pass_all_k=all(b_outcomes),
-                candidate_pass_all_k=all(c_outcomes),
-                baseline_pass_any_k=any(b_outcomes),
-                candidate_pass_any_k=any(c_outcomes),
-                baseline_mean_latency_ms=(
-                    round(sum(b_lats) / len(b_lats), 2) if b_lats else None
-                ),
-                candidate_mean_latency_ms=(
-                    round(sum(c_lats) / len(c_lats), 2) if c_lats else None
-                ),
-                candidate_violations=sorted(set(c_violations)),
-                candidate_receipt_vetoes=c_vetoes,
-                direction=direction,
-            )
-        )
-
-    n_cases = len(case_comparisons)
-    base_pass_rate = sum(c.baseline_pass_rate for c in case_comparisons) / n_cases
-    cand_pass_rate = sum(c.candidate_pass_rate for c in case_comparisons) / n_cases
-    delta = cand_pass_rate - base_pass_rate
-
-    ci_low, ci_high = _cluster_bootstrap_delta_ci(
-        list(clusters.values()),
-        alpha=cfg.alpha,
-        samples=cfg.bootstrap_samples,
-        seed=cfg.seed,
-    )
-    p_val = exact_mcnemar_p_value(b_improved, c_regressed)
-
-    base_pass_at_k = sum(c.baseline_pass_any_k for c in case_comparisons) / n_cases
-    cand_pass_at_k = sum(c.candidate_pass_any_k for c in case_comparisons) / n_cases
-    base_pass_all_k = sum(c.baseline_pass_all_k for c in case_comparisons) / n_cases
-    cand_pass_all_k = sum(c.candidate_pass_all_k for c in case_comparisons) / n_cases
-
-    base_mean_cost = sum(base_costs) / len(base_costs) if base_costs else None
-    cand_mean_cost = sum(cand_costs) / len(cand_costs) if cand_costs else None
-
-    base_mean_lat = sum(base_latencies) / len(base_latencies) if base_latencies else None
-    cand_mean_lat = sum(cand_latencies) / len(cand_latencies) if cand_latencies else None
-    base_p95_lat = _percentile(base_latencies, 95.0) if base_latencies else None
-    cand_p95_lat = _percentile(cand_latencies, 95.0) if cand_latencies else None
-    lat_delta_ms = (
-        cand_mean_lat - base_mean_lat
-        if base_mean_lat is not None and cand_mean_lat is not None
-        else None
-    )
-    lat_delta_ratio = (
-        lat_delta_ms / base_mean_lat
-        if lat_delta_ms is not None and base_mean_lat
-        else None
+def _build_schema_breakage(
+    cid: str,
+    group_id: str,
+    base: _CaseEvalStats,
+    cand: _CaseEvalStats,
+) -> SchemaBreakageDiff | None:
+    if not (base.has_schema_contract or cand.has_schema_contract):
+        return None
+    b_valid = base.valid_json_rate
+    c_valid = cand.valid_json_rate
+    new_viols = sorted(cand.schema_violations - base.schema_violations)
+    if not (new_viols or c_valid < b_valid):
+        return None
+    return SchemaBreakageDiff(
+        case_id=cid,
+        group_id=group_id,
+        baseline_valid_json_rate=round(b_valid, 4),
+        candidate_valid_json_rate=round(c_valid, 4),
+        new_schema_violations=new_viols or sorted(cand.schema_violations),
     )
 
+
+def _build_tool_call_breakage(
+    cid: str,
+    group_id: str,
+    b_recs: list[EvalRecord],
+    c_recs: list[EvalRecord],
+    cand_violations: list[str],
+) -> ToolCallBreakageDiff | None:
+    base_tool_set = {rec_t.tool_name for r in b_recs for rec_t in r.receipts if rec_t.ok}
+    cand_tool_set = {rec_t.tool_name for r in c_recs for rec_t in r.receipts if rec_t.ok}
+    dropped_tools = sorted(base_tool_set - cand_tool_set)
+    added_tools = sorted(cand_tool_set - base_tool_set)
+    missing_req_tools = sorted(
+        {
+            v.removeprefix("missing_required_tool:")
+            for v in cand_violations
+            if v.startswith("missing_required_tool:")
+        }
+    )
+    forbidden_called_set: set[str] = set()
+    failed_tools_set: set[str] = set()
+    for r in c_recs:
+        forbidden_set = set(r.forbidden_tools)
+        for rec_t in r.receipts:
+            if rec_t.tool_name in forbidden_set:
+                forbidden_called_set.add(rec_t.tool_name)
+            if not rec_t.ok:
+                failed_tools_set.add(rec_t.tool_name)
+    forbidden_called = sorted(forbidden_called_set)
+    failed_tools = sorted(failed_tools_set)
+    if not (dropped_tools or missing_req_tools or forbidden_called or failed_tools):
+        return None
+    return ToolCallBreakageDiff(
+        case_id=cid,
+        group_id=group_id,
+        baseline_tools=sorted(base_tool_set),
+        candidate_tools=sorted(cand_tool_set),
+        dropped_tools=dropped_tools,
+        added_tools=added_tools,
+        missing_required_tools=missing_req_tools,
+        forbidden_tools_called=forbidden_called,
+        failed_tools=failed_tools,
+    )
+
+
+def _majority_outcome(rate: float) -> bool | None:
+    """Symmetric strict majority: True if > 0.5, False if < 0.5, None on exact 50/50 tie."""
+    if rate > 0.5:
+        return True
+    if rate < 0.5:
+        return False
+    return None
+
+
+def _evaluate_gate_reasons(
+    cfg: GateConfig,
+    *,
+    cand_invariant_failures: int,
+    delta: float,
+    ci_low: float,
+    b_improved: int,
+    c_regressed: int,
+    p_val: float,
+    base_mean_cost: float | None,
+    cand_mean_cost: float | None,
+    base_mean_lat: float | None,
+    cand_mean_lat: float | None,
+    lat_delta_ratio: float | None,
+    cand_p95_lat: float | None,
+) -> list[str]:
     reasons: list[str] = []
     if cand_invariant_failures > cfg.max_hard_invariant_failures:
         reasons.append(
@@ -341,6 +266,173 @@ def gate(
             f"Candidate p95 latency ({cand_p95_lat:.0f}ms) exceeded limit "
             f"({cfg.max_p95_latency_ms:.0f}ms)."
         )
+    return reasons
+
+
+def gate(
+    baseline: list[EvalRecord],
+    candidate: list[EvalRecord],
+    config: GateConfig | None = None,
+) -> GateReport:
+    """Compare baseline vs. candidate runs and emit a SHIP or HOLD verdict.
+
+    Records are paired by overlapping ``case_id`` (non-overlapping cases are ignored;
+    zero overlapping cases raises ``ValueError``). Exact McNemar counts discordant flips
+    using symmetric strict majority (> 0.5 vs. < 0.5, excluding exact 50/50 ties when
+    repeats is even), while the cluster bootstrap CI resamples continuous per-case
+    pass-rate deltas grouped by ``group_id``.
+    """
+    cfg = config or GateConfig()
+
+    base_by_case: dict[str, list[EvalRecord]] = defaultdict(list)
+    cand_by_case: dict[str, list[EvalRecord]] = defaultdict(list)
+    for rec in baseline:
+        base_by_case[rec.case_id].append(rec)
+    for rec in candidate:
+        cand_by_case[rec.case_id].append(rec)
+
+    common_cases = sorted(base_by_case.keys() & cand_by_case.keys())
+    if not common_cases:
+        raise ValueError("No overlapping case_id entries between baseline and candidate.")
+
+    case_comparisons: list[CaseComparison] = []
+    schema_breakages: list[SchemaBreakageDiff] = []
+    tool_call_breakages: list[ToolCallBreakageDiff] = []
+    clusters: dict[str, list[float]] = defaultdict(list)
+
+    b_improved = 0
+    c_regressed = 0
+    cand_invariant_failures = 0
+    cand_receipt_vetoes = 0
+
+    base_rates: list[float] = []
+    cand_rates: list[float] = []
+    base_costs: list[float] = []
+    cand_costs: list[float] = []
+    base_latencies: list[float] = []
+    cand_latencies: list[float] = []
+
+    for cid in common_cases:
+        b_recs = sorted(base_by_case[cid], key=lambda r: r.run_index)
+        c_recs = sorted(cand_by_case[cid], key=lambda r: r.run_index)
+        group_id = c_recs[0].cluster_key
+
+        b_stats = _evaluate_case_runs(b_recs, cfg)
+        c_stats = _evaluate_case_runs(c_recs, cfg)
+
+        cand_invariant_failures += c_stats.invariant_failures
+        cand_receipt_vetoes += c_stats.receipt_vetoes
+        base_costs.extend(b_stats.costs)
+        cand_costs.extend(c_stats.costs)
+        base_latencies.extend(b_stats.latencies)
+        cand_latencies.extend(c_stats.latencies)
+
+        schema_diff = _build_schema_breakage(cid, group_id, b_stats, c_stats)
+        if schema_diff is not None:
+            schema_breakages.append(schema_diff)
+
+        tool_diff = _build_tool_call_breakage(cid, group_id, b_recs, c_recs, c_stats.violations)
+        if tool_diff is not None:
+            tool_call_breakages.append(tool_diff)
+
+        b_rate = b_stats.pass_rate
+        c_rate = c_stats.pass_rate
+        base_rates.append(b_rate)
+        cand_rates.append(c_rate)
+
+        b_maj = _majority_outcome(b_rate)
+        c_maj = _majority_outcome(c_rate)
+        if b_maj is False and c_maj is True:
+            b_improved += 1
+            direction = "improved"
+        elif b_maj is True and c_maj is False:
+            c_regressed += 1
+            direction = "regressed"
+        elif c_rate > b_rate:
+            direction = "improved"
+        elif c_rate < b_rate:
+            direction = "regressed"
+        else:
+            direction = "unchanged"
+
+        clusters[group_id].append(c_rate - b_rate)
+        case_comparisons.append(
+            CaseComparison(
+                case_id=cid,
+                group_id=group_id,
+                baseline_pass_rate=round(b_rate, 4),
+                candidate_pass_rate=round(c_rate, 4),
+                baseline_pass_all_k=all(b_stats.outcomes),
+                candidate_pass_all_k=all(c_stats.outcomes),
+                baseline_pass_any_k=any(b_stats.outcomes),
+                candidate_pass_any_k=any(c_stats.outcomes),
+                baseline_mean_latency_ms=(
+                    round(sum(b_stats.latencies) / len(b_stats.latencies), 2)
+                    if b_stats.latencies
+                    else None
+                ),
+                candidate_mean_latency_ms=(
+                    round(sum(c_stats.latencies) / len(c_stats.latencies), 2)
+                    if c_stats.latencies
+                    else None
+                ),
+                candidate_violations=sorted(set(c_stats.violations)),
+                candidate_receipt_vetoes=c_stats.receipt_vetoes,
+                direction=direction,
+            )
+        )
+
+    n_cases = len(case_comparisons)
+    base_pass_rate = sum(base_rates) / n_cases
+    cand_pass_rate = sum(cand_rates) / n_cases
+    delta = cand_pass_rate - base_pass_rate
+
+    ci_low, ci_high = _cluster_bootstrap_delta_ci(
+        list(clusters.values()),
+        alpha=cfg.alpha,
+        samples=cfg.bootstrap_samples,
+        seed=cfg.seed,
+    )
+    p_val = exact_mcnemar_p_value(b_improved, c_regressed)
+
+    base_pass_at_k = sum(c.baseline_pass_any_k for c in case_comparisons) / n_cases
+    cand_pass_at_k = sum(c.candidate_pass_any_k for c in case_comparisons) / n_cases
+    base_pass_all_k = sum(c.baseline_pass_all_k for c in case_comparisons) / n_cases
+    cand_pass_all_k = sum(c.candidate_pass_all_k for c in case_comparisons) / n_cases
+
+    base_mean_cost = sum(base_costs) / len(base_costs) if base_costs else None
+    cand_mean_cost = sum(cand_costs) / len(cand_costs) if cand_costs else None
+
+    base_mean_lat = sum(base_latencies) / len(base_latencies) if base_latencies else None
+    cand_mean_lat = sum(cand_latencies) / len(cand_latencies) if cand_latencies else None
+    base_p95_lat = _percentile(base_latencies, 95.0) if base_latencies else None
+    cand_p95_lat = _percentile(cand_latencies, 95.0) if cand_latencies else None
+    lat_delta_ms = (
+        cand_mean_lat - base_mean_lat
+        if base_mean_lat is not None and cand_mean_lat is not None
+        else None
+    )
+    lat_delta_ratio = (
+        lat_delta_ms / base_mean_lat
+        if lat_delta_ms is not None and base_mean_lat
+        else None
+    )
+
+    reasons = _evaluate_gate_reasons(
+        cfg,
+        cand_invariant_failures=cand_invariant_failures,
+        delta=delta,
+        ci_low=ci_low,
+        b_improved=b_improved,
+        c_regressed=c_regressed,
+        p_val=p_val,
+        base_mean_cost=base_mean_cost,
+        cand_mean_cost=cand_mean_cost,
+        base_mean_lat=base_mean_lat,
+        cand_mean_lat=cand_mean_lat,
+        lat_delta_ratio=lat_delta_ratio,
+        cand_p95_lat=cand_p95_lat,
+    )
 
     verdict = "HOLD" if reasons else "SHIP"
     if not reasons:

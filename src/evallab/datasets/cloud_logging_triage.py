@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from evallab.schemas import EvalCase, ToolFixture
+from evallab.io import write_jsonl
+from evallab.schemas import EvalCase, JsonTypeName, ToolFixture
 
 TRIAGE_EXPECTED_KEYS = [
     "service",
@@ -25,7 +26,7 @@ TRIAGE_EXPECTED_KEYS = [
     "cited_receipt_ids",
 ]
 
-TRIAGE_EXPECTED_TYPES: dict[str, Any] = {
+TRIAGE_EXPECTED_TYPES: dict[str, JsonTypeName] = {
     "service": "str",
     "root_cause": "str",
     "severity": "str",
@@ -640,9 +641,5 @@ def build_cloud_logging_triage_suite() -> list[EvalCase]:
 def write_cloud_logging_triage_suite(path: Path) -> int:
     """Write the 100-case synthetic Cloud Logging triage suite as JSONL."""
     cases = build_cloud_logging_triage_suite()
-    resolved = path.resolve()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    with resolved.open("w", encoding="utf-8") as fh:
-        for case in cases:
-            fh.write(case.model_dump_json() + "\n")
+    write_jsonl(path, cases)
     return len(cases)

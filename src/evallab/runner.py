@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import json
-import os
-import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import json
+import threading
+import time
 from typing import Any, Protocol
 
+from evallab._utils import create_genai_client, run_ordered_concurrent, strip_markdown_fences
 from evallab.datasets.cloud_logging_triage import TRIAGE_TOOL_DECLARATIONS
 from evallab.judges import Judge, _retry_transient
 from evallab.schemas import EvalCase, EvalRecord, ToolReceipt
@@ -26,13 +25,11 @@ DEFAULT_TRIAGE_SYSTEM_INSTRUCTION = (
 )
 
 
-def _strip_markdown_fences(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3 and lines[-1].strip() == "```":
-            return "\n".join(lines[1:-1]).strip()
-    return text
+def _step_field(step: Any, key: str) -> Any:
+    """Read a field from either a dict step or a SDK step object."""
+    if isinstance(step, dict):
+        return step.get(key)
+    return getattr(step, key, None)
 
 
 def _extract_cited_receipt_ids(output_text: str) -> list[str]:
@@ -220,31 +217,12 @@ class GeminiTargetExecutor:
         with self._client_lock:
             if self._client is not None:
                 return self._client
-            try:
-                from google import genai
-            except ImportError as exc:
-                raise RuntimeError(
-                    "GeminiTargetExecutor requires google-genai. Install with: uv sync --extra gemini"
-                ) from exc
-
-            if self.vertexai:
-                proj = self.project or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
-                if not proj:
-                    try:
-                        import google.auth
-
-                        _, detected = google.auth.default()
-                        proj = (detected or "").strip()
-                    except Exception:
-                        proj = ""
-                if not proj:
-                    raise ValueError("Set GOOGLE_CLOUD_PROJECT or pass project=... for Vertex AI.")
-                self._client = genai.Client(vertexai=True, project=proj, location=self.location)
-            else:
-                api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-                if not api_key:
-                    raise ValueError("Set GEMINI_API_KEY in environment for Gemini Developer API.")
-                self._client = genai.Client(api_key=api_key)
+            self._client = create_genai_client(
+                vertexai=self.vertexai,
+                project=self.project,
+                location=self.location,
+                caller="GeminiTargetExecutor",
+            )
             return self._client
 
     def execute(self, case: EvalCase, *, run_index: int = 0) -> ExecutionResult:
@@ -264,6 +242,8 @@ class GeminiTargetExecutor:
         total_in = 0
         total_out = 0
         final_text = ""
+        last_raw_out = ""
+        max_turns_exhausted = False
         t0 = time.perf_counter()
 
         for turn in range(self.max_turns):
@@ -283,8 +263,9 @@ class GeminiTargetExecutor:
                 total_in += int(getattr(usage, "total_input_tokens", 0) or 0)
                 total_out += int(getattr(usage, "total_output_tokens", 0) or 0)
 
+            last_raw_out = str(getattr(resp, "output_text", "") or "")
             steps = list(getattr(resp, "steps", None) or [])
-            fc_steps = [s for s in steps if getattr(s, "type", None) == "function_call"]
+            fc_steps = [s for s in steps if _step_field(s, "type") == "function_call"]
 
             for step in steps:
                 if hasattr(step, "model_dump"):
@@ -293,13 +274,12 @@ class GeminiTargetExecutor:
                     history.append(step)
 
             if not fc_steps:
-                raw_out = str(getattr(resp, "output_text", "") or "")
-                final_text = _strip_markdown_fences(raw_out) if self.strip_markdown_fences else raw_out
+                final_text = strip_markdown_fences(last_raw_out) if self.strip_markdown_fences else last_raw_out
                 break
 
             for fc_idx, fc in enumerate(fc_steps):
-                tool_name = str(getattr(fc, "name", "") or "")
-                call_id = str(getattr(fc, "id", "") or f"call_{turn}_{fc_idx}")
+                tool_name = str(_step_field(fc, "name") or "")
+                call_id = str(_step_field(fc, "id") or f"call_{turn}_{fc_idx}")
                 t_tool = time.perf_counter()
                 fixture = case.tool_fixtures.get(tool_name)
                 if fixture is not None:
@@ -336,6 +316,10 @@ class GeminiTargetExecutor:
                         "result": result_payload,
                     }
                 )
+        else:
+            max_turns_exhausted = True
+            if last_raw_out:
+                final_text = strip_markdown_fences(last_raw_out) if self.strip_markdown_fences else last_raw_out
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         cost_usd: float | None = None
@@ -350,6 +334,9 @@ class GeminiTargetExecutor:
             )
 
         cited = _extract_cited_receipt_ids(final_text)
+        exec_meta: dict[str, Any] = {"model": self.model_name, "run_index": run_index}
+        if max_turns_exhausted:
+            exec_meta["max_turns_exhausted"] = True
         return ExecutionResult(
             output_text=final_text,
             receipts=receipts,
@@ -358,7 +345,7 @@ class GeminiTargetExecutor:
             input_tokens=total_in,
             output_tokens=total_out,
             cost_usd=cost_usd,
-            metadata={"model": self.model_name, "run_index": run_index},
+            metadata=exec_meta,
         )
 
 
@@ -425,47 +412,21 @@ def run_suite(
     max_workers: int = 1,
     on_progress: ProgressCallback | None = None,
 ) -> list[EvalRecord]:
-    """Execute a suite of EvalCase items and return deterministically ordered EvalRecord trials."""
+    """Execute a suite of EvalCase items and return deterministically ordered EvalRecord trials.
+
+    Jobs are ordered outer-by-case, inner-by-repeat (``run_index = 0..repeats-1``).
+    When ``judge`` is ``None`` or a case has an empty ``rubric``, trials default to
+    ``passed=True`` so deterministic invariants and receipt checks act as the sole gate.
+    """
     if repeats < 1:
         raise ValueError("repeats must be >= 1")
     if max_workers < 1:
         raise ValueError("max_workers must be >= 1")
 
-    jobs = [
-        (idx, case, run_idx)
-        for idx, (case, run_idx) in enumerate(
-            (case, r) for case in cases for r in range(repeats)
-        )
-    ]
-    total = len(jobs)
-    if total == 0:
-        return []
-
-    if max_workers == 1 or total == 1:
-        records: list[EvalRecord] = []
-        for idx, case, run_idx in jobs:
-            rec = _run_one_trial(case, run_idx, executor, judge)
-            records.append(rec)
-            if on_progress is not None:
-                on_progress(idx + 1, total, rec)
-        return records
-
-    ordered: list[EvalRecord | None] = [None] * total
-    completed = 0
-    progress_lock = threading.Lock()
-
-    with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
-        future_map = {
-            pool.submit(_run_one_trial, case, run_idx, executor, judge): idx
-            for idx, case, run_idx in jobs
-        }
-        for fut in as_completed(future_map):
-            idx = future_map[fut]
-            rec = fut.result()
-            ordered[idx] = rec
-            if on_progress is not None:
-                with progress_lock:
-                    completed += 1
-                    on_progress(completed, total, rec)
-
-    return [r for r in ordered if r is not None]
+    jobs = [(case, run_idx) for case in cases for run_idx in range(repeats)]
+    return run_ordered_concurrent(
+        jobs,
+        lambda job: _run_one_trial(job[0], job[1], executor, judge),
+        max_workers=max_workers,
+        on_progress=on_progress,
+    )

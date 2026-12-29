@@ -7,6 +7,30 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+JsonTypeName = Literal["str", "int", "float", "number", "bool", "list", "dict"]
+
+
+class _ContractFields(BaseModel):
+    """Shared deterministic invariant and schema contract fields."""
+
+    required_tools: list[str] = Field(default_factory=list)
+    forbidden_tools: list[str] = Field(default_factory=list)
+    required_substrings: list[str] = Field(default_factory=list)
+    forbidden_substrings: list[str] = Field(default_factory=list)
+    require_valid_json: bool = False
+    expected_json_keys: list[str] = Field(default_factory=list)
+    expected_json_types: dict[str, JsonTypeName] = Field(default_factory=dict)
+
+    @property
+    def has_schema_contract(self) -> bool:
+        """Return True if any JSON validity, key, or type contract is declared."""
+        return (
+            self.require_valid_json
+            or bool(self.expected_json_keys)
+            or bool(self.expected_json_types)
+        )
+
+
 class ToolReceipt(BaseModel):
     """Ground-truth execution record emitted by a tool call during a run."""
 
@@ -17,7 +41,7 @@ class ToolReceipt(BaseModel):
     latency_ms: float | None = Field(default=None, ge=0.0)
 
 
-class EvalRecord(BaseModel):
+class EvalRecord(_ContractFields):
     """One execution trial of a case under a baseline or candidate target."""
 
     case_id: str = Field(min_length=1)
@@ -27,15 +51,6 @@ class EvalRecord(BaseModel):
     output_text: str = ""
     cited_receipt_ids: list[str] = Field(default_factory=list)
     receipts: list[ToolReceipt] = Field(default_factory=list)
-    required_tools: list[str] = Field(default_factory=list)
-    forbidden_tools: list[str] = Field(default_factory=list)
-    required_substrings: list[str] = Field(default_factory=list)
-    forbidden_substrings: list[str] = Field(default_factory=list)
-    require_valid_json: bool = False
-    expected_json_keys: list[str] = Field(default_factory=list)
-    expected_json_types: dict[
-        str, Literal["str", "int", "float", "number", "bool", "list", "dict"]
-    ] = Field(default_factory=dict)
     latency_ms: float | None = Field(default=None, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     output_tokens: int | None = Field(default=None, ge=0)
@@ -54,7 +69,7 @@ class ToolFixture(BaseModel):
     response: dict[str, Any] = Field(default_factory=dict)
 
 
-class EvalCase(BaseModel):
+class EvalCase(_ContractFields):
     """One benchmark case executed by `evallab run` to produce EvalRecord trials."""
 
     case_id: str = Field(min_length=1)
@@ -63,15 +78,6 @@ class EvalCase(BaseModel):
     prompt: str = Field(min_length=1)
     rubric: str = ""
     tool_fixtures: dict[str, ToolFixture] = Field(default_factory=dict)
-    required_tools: list[str] = Field(default_factory=list)
-    forbidden_tools: list[str] = Field(default_factory=list)
-    required_substrings: list[str] = Field(default_factory=list)
-    forbidden_substrings: list[str] = Field(default_factory=list)
-    require_valid_json: bool = False
-    expected_json_keys: list[str] = Field(default_factory=list)
-    expected_json_types: dict[
-        str, Literal["str", "int", "float", "number", "bool", "list", "dict"]
-    ] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -110,8 +116,8 @@ class InvariantResult(BaseModel):
 class GateConfig(BaseModel):
     """Release-gate thresholds for baseline vs. candidate comparison."""
 
-    min_delta: float = 0.0
-    max_regression_ci_low: float = -0.02
+    min_delta: float = Field(default=0.0, ge=-1.0, le=1.0)
+    max_regression_ci_low: float = Field(default=-0.02, ge=-1.0, le=1.0)
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
     bootstrap_samples: int = Field(default=2000, ge=100, le=50000)
     seed: int = 42
@@ -195,6 +201,15 @@ class PairwiseFlipSample(BaseModel):
     case_id: str = Field(min_length=1)
     winner_ab: Literal["A", "B", "tie"]
     winner_ba: Literal["A", "B", "tie"]
+
+    @property
+    def is_flip(self) -> bool:
+        """Return True when non-tie winners contradict under A/B vs. B/A order swap."""
+        return (
+            self.winner_ab != "tie"
+            and self.winner_ba != "tie"
+            and self.winner_ab != self.winner_ba
+        )
 
 
 class CalibrationConfig(BaseModel):

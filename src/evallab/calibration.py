@@ -72,7 +72,12 @@ def calibrate(
     pairwise_flips: list[PairwiseFlipSample] | None = None,
     config: CalibrationConfig | None = None,
 ) -> CalibrationReport:
-    """Audit an LLM judge against human ground truth and optional A/B flip probes."""
+    """Audit an LLM judge against human ground truth and optional A/B flip probes.
+
+    When a ground-truth class is absent (``tp + fn == 0`` or ``tn + fp == 0``),
+    the corresponding TPR or TNR defaults to ``1.0`` (FNR/FPR ``0.0``). In pairwise
+    probes, ties are excluded from the flip count while remaining in the denominator.
+    """
     if not samples:
         raise ValueError("Calibration requires at least one human-labeled sample.")
     cfg = config or CalibrationConfig()
@@ -105,11 +110,7 @@ def calibrate(
     pos_count = len(pairwise_flips or [])
     pos_flip_rate: float | None = None
     if pairwise_flips:
-        flips = sum(
-            1
-            for p in pairwise_flips
-            if p.winner_ab != "tie" and p.winner_ba != "tie" and p.winner_ab != p.winner_ba
-        )
+        flips = sum(1 for p in pairwise_flips if p.is_flip)
         pos_flip_rate = flips / pos_count
 
     fp_tokens = [

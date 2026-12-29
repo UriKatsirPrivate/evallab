@@ -2,7 +2,7 @@
 
 Auto-loaded when `evallab` is installed. Provides:
 - `evallab_gate` fixture (`assert_ship`, `compare`)
-- `evallab_calibrate` fixture (`assert_calibrated`)
+- `evallab_calibrate` fixture (`assert_calibrated`, `audit`)
 - `evallab_assert_invariants` fixture (single-record deterministic/receipt assertions)
 - CLI options: `--evallab-report-dir`, `--evallab-min-delta`, `--evallab-max-latency-ratio`, `--evallab-seed`
 - `@pytest.mark.evallab` marker and compact terminal summary
@@ -10,17 +10,19 @@ Auto-loaded when `evallab` is installed. Provides:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-import re
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
 import pytest
+from pydantic import BaseModel
 
+from evallab._utils import sanitize_terminal_text
 from evallab.calibration import calibrate as run_calibrate
 from evallab.gating import gate as run_gate
 from evallab.invariants import evaluate_record
-from evallab.io import load_jsonl
+from evallab.io import load_jsonl, safe_child_path, safe_slug
 from evallab.report import (
     render_calibration_html,
     render_calibration_markdown,
@@ -38,44 +40,51 @@ from evallab.schemas import (
     PairwiseFlipSample,
 )
 
+_TModel = TypeVar("_TModel", bound=BaseModel)
 _RECORDER_KEY = pytest.StashKey[list[str]]()
 
-
-def _safe_slug(name: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
-    return slug or "report"
+_safe_slug = safe_slug
+_safe_child_path = safe_child_path
 
 
-def _safe_child_path(base_dir: Path, filename: str) -> Path:
-    root = base_dir.resolve()
-    target = (root / filename).resolve()
-    if not target.is_relative_to(root):
-        raise ValueError(f"Refusing to write outside report directory: {filename}")
-    return target
+class InvariantAsserter(Protocol):
+    """Callable returned by the ``evallab_assert_invariants`` pytest fixture."""
+
+    def __call__(
+        self,
+        record: EvalRecord,
+        *,
+        strict_conjunction: bool = True,
+        require_receipt_grounding: bool = True,
+    ) -> InvariantResult: ...
 
 
-def _coerce_records(source: list[EvalRecord] | Path | str) -> list[EvalRecord]:
+def _coerce_models(
+    source: Sequence[_TModel] | Path | str,
+    model_cls: type[_TModel],
+) -> list[_TModel]:
     if isinstance(source, (str, Path)):
-        return load_jsonl(Path(source), EvalRecord)
+        return load_jsonl(Path(source), model_cls)
     return list(source)
 
 
-def _coerce_calibration_samples(
-    source: list[CalibrationSample] | Path | str,
-) -> list[CalibrationSample]:
-    if isinstance(source, (str, Path)):
-        return load_jsonl(Path(source), CalibrationSample)
-    return list(source)
-
-
-def _coerce_flips(
-    source: list[PairwiseFlipSample] | Path | str | None,
-) -> list[PairwiseFlipSample] | None:
-    if source is None:
-        return None
-    if isinstance(source, (str, Path)):
-        return load_jsonl(Path(source), PairwiseFlipSample)
-    return list(source)
+def _write_report_artifacts(
+    report_dir: Path | None,
+    label: str,
+    suffix: str,
+    html_content: str,
+    report: BaseModel,
+) -> None:
+    if report_dir is None:
+        return
+    report_dir.mkdir(parents=True, exist_ok=True)
+    slug = safe_slug(label)
+    safe_child_path(report_dir, f"{slug}_{suffix}.html").write_text(
+        html_content, encoding="utf-8"
+    )
+    safe_child_path(report_dir, f"{slug}_{suffix}.json").write_text(
+        report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -150,19 +159,9 @@ class EvalLabGateHelper:
             updates["max_latency_increase_ratio"] = self.max_latency_ratio_override
         if self.seed_override is not None:
             updates["seed"] = self.seed_override
-        return base.model_copy(update=updates) if updates else base
-
-    def _write_artifacts(self, label: str, report: GateReport) -> None:
-        if self.report_dir is None:
-            return
-        self.report_dir.mkdir(parents=True, exist_ok=True)
-        slug = _safe_slug(label)
-        _safe_child_path(self.report_dir, f"{slug}_gate.html").write_text(
-            render_gate_html(report), encoding="utf-8"
-        )
-        _safe_child_path(self.report_dir, f"{slug}_gate.json").write_text(
-            report.model_dump_json(indent=2) + "\n", encoding="utf-8"
-        )
+        if not updates:
+            return base
+        return GateConfig.model_validate({**base.model_dump(), **updates})
 
     def compare(
         self,
@@ -175,18 +174,25 @@ class EvalLabGateHelper:
         """Evaluate baseline vs. candidate and return GateReport without failing the test."""
         label = name or self.default_name
         report = run_gate(
-            _coerce_records(baseline),
-            _coerce_records(candidate),
+            _coerce_models(baseline, EvalRecord),
+            _coerce_models(candidate, EvalRecord),
             self._effective_config(config),
         )
-        self._write_artifacts(label, report)
+        _write_report_artifacts(
+            self.report_dir,
+            label,
+            "gate",
+            render_gate_html(report),
+            report,
+        )
         lat_txt = (
             f", latency {report.latency_delta_ratio:+.1%}"
             if report.latency_delta_ratio is not None
             else ""
         )
+        safe_label = sanitize_terminal_text(label)
         self._recorder.append(
-            f"gate [{label}]: {report.verdict} "
+            f"gate [{safe_label}]: {report.verdict} "
             f"({report.baseline_pass_rate:.1%} -> {report.candidate_pass_rate:.1%}, "
             f"delta {report.delta_pass_rate:+.1%}, "
             f"vetoes={report.candidate_receipt_vetoes}, "
@@ -221,18 +227,6 @@ class EvalLabCalibrateHelper:
     report_dir: Path | None = None
     _recorder: list[str] = field(default_factory=list)
 
-    def _write_artifacts(self, label: str, report: CalibrationReport) -> None:
-        if self.report_dir is None:
-            return
-        self.report_dir.mkdir(parents=True, exist_ok=True)
-        slug = _safe_slug(label)
-        _safe_child_path(self.report_dir, f"{slug}_calibration.html").write_text(
-            render_calibration_html(report), encoding="utf-8"
-        )
-        _safe_child_path(self.report_dir, f"{slug}_calibration.json").write_text(
-            report.model_dump_json(indent=2) + "\n", encoding="utf-8"
-        )
-
     def audit(
         self,
         samples: list[CalibrationSample] | Path | str,
@@ -243,16 +237,29 @@ class EvalLabCalibrateHelper:
     ) -> CalibrationReport:
         """Run `evallab.calibrate()` and return CalibrationReport without failing the test."""
         label = name or self.default_name
+        coerced_flips = (
+            _coerce_models(pairwise_flips, PairwiseFlipSample)
+            if pairwise_flips is not None
+            else None
+        )
         report = run_calibrate(
-            _coerce_calibration_samples(samples),
-            pairwise_flips=_coerce_flips(pairwise_flips),
+            _coerce_models(samples, CalibrationSample),
+            pairwise_flips=coerced_flips,
             config=config,
         )
-        self._write_artifacts(label, report)
+        _write_report_artifacts(
+            self.report_dir,
+            label,
+            "calibration",
+            render_calibration_html(report),
+            report,
+        )
         status = "CALIBRATED" if report.calibrated else "UNCALIBRATED"
+        safe_label = sanitize_terminal_text(label)
+        safe_judge = sanitize_terminal_text(report.judge_model)
         self._recorder.append(
-            f"calibrate [{label}]: {status} "
-            f"(judge={report.judge_model}, kappa={report.cohens_kappa:.3f}, "
+            f"calibrate [{safe_label}]: {status} "
+            f"(judge={safe_judge}, kappa={report.cohens_kappa:.3f}, "
             f"FPR={report.fpr:.1%}, FNR={report.fnr:.1%})"
         )
         return report
@@ -307,8 +314,12 @@ def evallab_calibrate(request: pytest.FixtureRequest) -> EvalLabCalibrateHelper:
 
 
 @pytest.fixture
-def evallab_assert_invariants():
-    """Pytest fixture returning a helper that asserts deterministic invariants & receipt grounding."""
+def evallab_assert_invariants() -> InvariantAsserter:
+    """Pytest fixture returning a helper that asserts deterministic invariants & receipt grounding.
+
+    Calls ``evaluate_record(record, strict_conjunction=..., require_receipt_grounding=...)``
+    and fails the test via ``pytest.fail`` with sanitized violation diagnostics if ``passed`` is False.
+    """
 
     def _assert(
         record: EvalRecord,
@@ -322,9 +333,11 @@ def evallab_assert_invariants():
             require_receipt_grounding=require_receipt_grounding,
         )
         if not res.passed:
+            safe_case = sanitize_terminal_text(record.case_id)
+            safe_viols = ", ".join(sanitize_terminal_text(v) for v in res.violations)
             pytest.fail(
-                f"evallab invariant check failed for case '{record.case_id}' "
-                f"(receipt_vetoed={res.receipt_vetoed}): {', '.join(res.violations) or 'base passed=False'}",
+                f"evallab invariant check failed for case '{safe_case}' "
+                f"(receipt_vetoed={res.receipt_vetoed}): {safe_viols or 'base passed=False'}",
                 pytrace=False,
             )
         return res

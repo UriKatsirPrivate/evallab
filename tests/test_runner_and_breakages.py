@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from evallab import (
@@ -22,24 +24,31 @@ from evallab import (
     run_suite,
 )
 from evallab.cli import app
-from evallab.datasets import build_cloud_logging_triage_suite
+from evallab.datasets import build_cloud_logging_triage_suite, write_cloud_logging_triage_suite
 from evallab.io import load_jsonl
+from evallab.judges import _retry_transient
 from evallab.report import render_gate_html, render_gate_markdown
 
-runner = CliRunner()
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
-
-def test_cloud_logging_triage_suite_has_100_cases_and_20_clusters() -> None:
+def test_cloud_logging_triage_suite_has_100_cases_and_20_clusters(
+    examples_dir: Path, tmp_path: Path
+) -> None:
     cases = build_cloud_logging_triage_suite()
     assert len(cases) == 100
     assert len({c.case_id for c in cases}) == 100
     assert len({c.group_id for c in cases}) == 20
     assert {c.persona for c in cases} == {"standard", "novice", "skeptical", "confused"}
 
-    disk_cases = load_jsonl(EXAMPLES / "cloud_logging_triage_100.jsonl", EvalCase)
+    disk_cases = load_jsonl(examples_dir / "cloud_logging_triage_100.jsonl", EvalCase)
     assert len(disk_cases) == 100
     assert disk_cases[0].case_id == cases[0].case_id
+
+    out_path = tmp_path / "nested" / "suite.jsonl"
+    written_count = write_cloud_logging_triage_suite(out_path)
+    assert written_count == 100
+    reloaded = load_jsonl(out_path, EvalCase)
+    assert len(reloaded) == 100
+    assert reloaded[0].case_id == cases[0].case_id
 
 
 def test_json_key_and_type_invariants() -> None:
@@ -55,6 +64,90 @@ def test_json_key_and_type_invariants() -> None:
     assert res.passed is False
     assert "missing_json_key:root_cause" in res.violations
     assert "wrong_json_type:cited_receipt_ids:list:str" in res.violations
+
+
+@pytest.mark.parametrize(
+    ("expected_type", "good_val", "bad_val"),
+    [
+        ("str", "ok", 123),
+        ("int", 5, True),
+        ("float", 1.5, True),
+        ("number", 5, True),
+        ("number", 1.5, "1.5"),
+        ("bool", True, 1),
+        ("list", [1, 2], {"a": 1}),
+        ("dict", {"a": 1}, [1, 2]),
+    ],
+)
+def test_evaluate_record_all_json_types_and_bool_rejection(
+    expected_type: str, good_val: Any, bad_val: Any
+) -> None:
+    good = EvalRecord(
+        case_id="t-good",
+        passed=True,
+        output_text=json.dumps({"val": good_val}),
+        expected_json_types={"val": expected_type},  # type: ignore[dict-item]
+    )
+    assert evaluate_record(good).passed is True
+
+    bad = EvalRecord(
+        case_id="t-bad",
+        passed=True,
+        output_text=json.dumps({"val": bad_val}),
+        expected_json_types={"val": expected_type},  # type: ignore[dict-item]
+    )
+    res = evaluate_record(bad)
+    assert res.passed is False
+    assert any(v.startswith(f"wrong_json_type:val:{expected_type}:") for v in res.violations)
+
+
+def test_evaluate_record_substrings_non_object_ok_false_and_strict_toggle() -> None:
+    # Non-object JSON when keys/types are expected
+    non_obj = EvalRecord(
+        case_id="non-obj",
+        passed=True,
+        output_text='["a", "b"]',
+        expected_json_keys=["k"],
+    )
+    assert "json_output_not_object" in evaluate_record(non_obj).violations
+
+    # Missing key declared only in expected_json_types + required/forbidden substrings
+    sub_rec = EvalRecord(
+        case_id="sub-1",
+        passed=True,
+        output_text=json.dumps({"msg": "FORBIDDEN_TOKEN"}),
+        expected_json_types={"only_in_types": "int"},
+        required_substrings=["MUST_HAVE"],
+        forbidden_substrings=["FORBIDDEN_TOKEN"],
+    )
+    res_sub = evaluate_record(sub_rec)
+    assert "missing_json_key:only_in_types" in res_sub.violations
+    assert "missing_substring:MUST_HAVE" in res_sub.violations
+    assert "forbidden_substring:FORBIDDEN_TOKEN" in res_sub.violations
+
+    # strict_conjunction=False ignores non-receipt violations when base passed=True
+    assert evaluate_record(sub_rec, strict_conjunction=False).passed is True
+
+    # ok=False receipt: fails required_tools & cited_receipt_ids, still triggers forbidden_tools
+    bad_receipt = EvalRecord(
+        case_id="ok-false",
+        passed=True,
+        required_tools=["query_logs"],
+        forbidden_tools=["delete_pod"],
+        cited_receipt_ids=["r_fail"],
+        receipts=[
+            ToolReceipt(receipt_id="r_fail", tool_name="query_logs", ok=False),
+            ToolReceipt(receipt_id="r_bad", tool_name="delete_pod", ok=False),
+        ],
+    )
+    res_ok = evaluate_record(bad_receipt)
+    assert res_ok.passed is False
+    assert res_ok.receipt_vetoed is True
+    assert "missing_required_tool:query_logs" in res_ok.violations
+    assert "called_forbidden_tool:delete_pod" in res_ok.violations
+    assert "ungrounded_receipt:r_fail" in res_ok.violations
+    # Even with strict_conjunction=False, receipt veto still fails
+    assert evaluate_record(bad_receipt, strict_conjunction=False).passed is False
 
 
 def test_gate_emits_schema_and_tool_call_breakage_diffs_and_escapes_html() -> None:
@@ -151,6 +244,8 @@ def test_mock_runner_to_gate_pipeline_catches_injected_regressions() -> None:
 
 
 def test_gemini_judge_decisions_noul_and_interactions_structured() -> None:
+    assert GeminiJudge().vertexai is True
+
     fake_decisions_client = SimpleNamespace(
         decisions=SimpleNamespace(
             create=lambda **kwargs: SimpleNamespace(
@@ -180,6 +275,117 @@ def test_gemini_judge_decisions_noul_and_interactions_structured() -> None:
     assert v2.passed is False
     assert v2.probability == 0.15
     assert v2.reason == "wrong"
+
+
+@pytest.mark.parametrize("bad_prob", [float("nan"), float("inf"), float("-inf"), "not-a-number", True, None])
+def test_gemini_judge_decisions_fails_closed_on_invalid_probability(bad_prob: Any) -> None:
+    fake_client = SimpleNamespace(
+        decisions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(
+                answers={"passes_rubric": SimpleNamespace(noul=bad_prob, confidence=float("nan"))}
+            )
+        )
+    )
+    verdict = GeminiJudge(use_decisions_api=True, client=fake_client).score(
+        prompt="p", output="o", rubric="r"
+    )
+    assert verdict.passed is False
+    assert verdict.probability == 0.0
+    assert verdict.confidence is None
+    assert "fail-closed" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    ("raw_output", "expected_passed", "expected_prob"),
+    [
+        ("", False, 0.0),
+        ("not json at all", False, 0.0),
+        ("[]", False, 0.0),
+        ("null", False, 0.0),
+        ('"ok"', False, 0.0),
+        ("123", False, 0.0),
+        ('{"passed": "false", "probability": 0.9, "reason": "str bool"}', False, 0.9),
+        ('{"passed": true, "probability": "NaN", "reason": "nan prob"}', True, None),
+        ('{"passed": true, "probability": "bad", "reason": "str prob"}', True, None),
+        ('{"passed": true, "probability": true, "reason": "bool prob"}', True, None),
+    ],
+)
+def test_gemini_judge_interactions_score_handles_malformed_and_nan(
+    raw_output: str, expected_passed: bool, expected_prob: float | None
+) -> None:
+    fake_client = SimpleNamespace(
+        interactions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(output_text=raw_output)
+        )
+    )
+    verdict = GeminiJudge(model="gemini-helium", client=fake_client).score(
+        prompt="p", output="o", rubric="r"
+    )
+    assert verdict.passed is expected_passed
+    assert verdict.probability == expected_prob
+    if verdict.probability is not None:
+        assert math.isfinite(verdict.probability)
+
+
+@pytest.mark.parametrize("raw_output", ["", "not-json", "[]", "null", '{"winner": "INVALID", "reason": "x"}'])
+def test_gemini_judge_compare_fallbacks_to_tie(raw_output: str) -> None:
+    fake_client = SimpleNamespace(
+        interactions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(output_text=raw_output)
+        )
+    )
+    v = GeminiJudge(model="gemini-helium", client=fake_client).compare(
+        prompt="p", response_a="a", response_b="b", rubric="r"
+    )
+    assert v.winner == "tie"
+
+    fake_dec = SimpleNamespace(
+        decisions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(
+                answers={"winner": SimpleNamespace(choice="UNKNOWN", confidence=float("nan"))}
+            )
+        )
+    )
+    v_dec = GeminiJudge(use_decisions_api=True, client=fake_dec).compare(
+        prompt="p", response_a="a", response_b="b", rubric="r"
+    )
+    assert v_dec.winner == "tie"
+    assert v_dec.confidence is None
+
+
+def test_retry_transient_retries_and_exhausts(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("evallab.judges.time.sleep", sleeps.append)
+
+    calls = 0
+
+    def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise RuntimeError("Error code: 429 RESOURCE_EXHAUSTED")
+        return "ok"
+
+    assert _retry_transient(flaky, attempts=4, base_delay=1.0) == "ok"
+    assert calls == 3
+    assert len(sleeps) == 2
+
+    def always_503() -> str:
+        raise RuntimeError("Error code: 503 UNAVAILABLE")
+
+    with pytest.raises(RuntimeError, match="503"):
+        _retry_transient(always_503, attempts=3, base_delay=0.1)
+
+
+def test_missing_credentials_raise_clear_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+
+    with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+        GeminiJudge(vertexai=False).score(prompt="p", output="o", rubric="r")
+
+    with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+        GeminiTargetExecutor(vertexai=False).execute(EvalCase(case_id="c1", prompt="hi"))
 
 
 def test_gemini_target_executor_multi_turn_tool_loop() -> None:
@@ -257,10 +463,62 @@ def test_gemini_target_executor_multi_turn_tool_loop() -> None:
     assert res.cost_usd is not None and res.cost_usd > 0
 
 
-def test_cli_run_single_and_ab_mock_modes(tmp_path: Path) -> None:
-    suite_path = EXAMPLES / "cloud_logging_triage_100.jsonl"
+def test_gemini_target_executor_dict_steps_unknown_tool_and_max_turns() -> None:
+    calls = 0
+
+    def fake_dict_steps(**kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return SimpleNamespace(
+                steps=[{"type": "function_call", "id": "d1", "name": "nonexistent_tool"}],
+                output_text="",
+                usage=None,
+            )
+        return SimpleNamespace(
+            steps=[{"type": "model_output", "content": []}],
+            output_text='{"cited_receipt_ids": []}',
+            usage=None,
+        )
+
+    exec1 = GeminiTargetExecutor(
+        model="gemini-helium",
+        client=SimpleNamespace(interactions=SimpleNamespace(create=fake_dict_steps)),
+    )
+    res1 = exec1.execute(EvalCase(case_id="c-dict", prompt="Check"))
+    assert calls == 2
+    assert len(res1.receipts) == 1
+    assert res1.receipts[0].tool_name == "nonexistent_tool"
+    assert res1.receipts[0].ok is False
+    assert res1.output_text == '{"cited_receipt_ids": []}'
+    assert "max_turns_exhausted" not in res1.metadata
+
+    # Max turns exhaustion sets metadata flag
+    exec_exhaust = GeminiTargetExecutor(
+        model="gemini-helium",
+        max_turns=2,
+        client=SimpleNamespace(
+            interactions=SimpleNamespace(
+                create=lambda **kw: SimpleNamespace(
+                    steps=[{"type": "function_call", "id": "loop", "name": "unknown"}],
+                    output_text="partial output",
+                    usage=None,
+                )
+            )
+        ),
+    )
+    res_ex = exec_exhaust.execute(EvalCase(case_id="c-loop", prompt="Loop forever"))
+    assert res_ex.metadata.get("max_turns_exhausted") is True
+    assert len(res_ex.receipts) == 2
+    assert res_ex.output_text == "partial output"
+
+
+def test_cli_run_single_and_ab_mock_modes(
+    cli_runner: CliRunner, examples_dir: Path, tmp_path: Path
+) -> None:
+    suite_path = examples_dir / "cloud_logging_triage_100.jsonl"
     single_out = tmp_path / "single.jsonl"
-    res1 = runner.invoke(
+    res1 = cli_runner.invoke(
         app,
         [
             "run",
@@ -278,7 +536,7 @@ def test_cli_run_single_and_ab_mock_modes(tmp_path: Path) -> None:
 
     html_out = tmp_path / "ab_gate.html"
     json_out = tmp_path / "ab_gate.json"
-    res2 = runner.invoke(
+    res2 = cli_runner.invoke(
         app,
         [
             "run",

@@ -4,12 +4,17 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from evallab import (
     CalibrationConfig,
     CalibrationSample,
+    EvalCase,
+    EvalRecord,
     GeminiJudge,
+    JudgeVerdict,
     MockJudge,
     MockTargetExecutor,
     PairwiseFlipSample,
@@ -22,11 +27,8 @@ from evallab import (
 )
 from evallab.cli import app
 from evallab.datasets import build_cloud_logging_triage_suite
-from evallab.io import load_jsonl, write_jsonl
+from evallab.io import load_jsonl
 from evallab.labeling import load_labeled_keys
-
-runner = CliRunner()
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def test_concurrent_run_suite_preserves_order_and_progress() -> None:
@@ -46,19 +48,38 @@ def test_concurrent_run_suite_preserves_order_and_progress() -> None:
     assert len(seen_progress) == 24
     assert seen_progress[-1][0] == 24
     assert seen_progress[-1][1] == 24
-    # Prompt and rubric are preserved on metadata for downstream labeling/re-scoring
     assert records[0].metadata["prompt"] == cases[0].prompt
     assert records[0].metadata["rubric"] == cases[0].rubric
 
 
-def test_blinded_labeling_hides_model_and_resumes(tmp_path: Path) -> None:
+def test_run_suite_validation_empty_and_unjudged_default() -> None:
+    executor = MockTargetExecutor(model_name="mock-fast")
+    with pytest.raises(ValueError, match="repeats"):
+        run_suite([], executor, repeats=0)
+    with pytest.raises(ValueError, match="max_workers"):
+        run_suite([], executor, max_workers=0)
+    assert run_suite([], executor) == []
+
+    cases = build_cloud_logging_triage_suite()[:2]
+    records = run_suite(cases, executor, judge=None)
+    assert len(records) == 2
+    assert all(r.passed is True for r in records)
+    assert "judge_model" not in records[0].metadata
+
+
+def test_blinded_labeling_hides_model_and_resumes_across_reordered_inputs(tmp_path: Path) -> None:
     cases = build_cloud_logging_triage_suite()[:4]
-    records = run_suite(
-        cases,
+    records_a = run_suite(
+        cases[:2],
         MockTargetExecutor(model_name="secret-model-xyz"),
         judge=MockJudge(pass_substring="service", model="secret-judge-999"),
     )
-    queue = build_blinded_queue([("run_a", records)], seed=7)
+    records_b = run_suite(
+        cases[2:],
+        MockTargetExecutor(model_name="secret-model-abc"),
+        judge=MockJudge(pass_substring="service", model="secret-judge-888"),
+    )
+    queue = build_blinded_queue([("run_a", records_a), ("run_b", records_b)], seed=7)
     assert len(queue) == 4
 
     printed: list[str] = []
@@ -73,16 +94,62 @@ def test_blinded_labeling_hides_model_and_resumes(tmp_path: Path) -> None:
     assert len(first_batch) == 2
     assert [s.human_pass for s in first_batch] == [True, False]
 
-    # Verify blinding: neither model name nor judge name appeared in displayed cards
     rendered_text = "\n".join(printed)
     assert "secret-model-xyz" not in rendered_text
     assert "secret-judge-999" not in rendered_text
 
-    # Resume skips the 2 already-labeled items
+    # Resume with REORDERED sources still skips the exact 2 already-labeled items
     already = load_labeled_keys(out_file)
     assert len(already) == 2
-    remaining = build_blinded_queue([("run_a", records)], seed=7, already_labeled_keys=already)
+    remaining = build_blinded_queue(
+        [("run_b", records_b), ("run_a", records_a)], seed=7, already_labeled_keys=already
+    )
     assert len(remaining) == 2
+    assert {item.sample_key for item in remaining}.isdisjoint(already)
+
+    # Subsetted source also preserves resume keys
+    subset_remaining = build_blinded_queue(
+        [("run_b", records_b)], seed=7, already_labeled_keys=already
+    )
+    assert {item.sample_key for item in subset_remaining}.isdisjoint(already)
+
+
+def test_labeling_interactive_edges_and_queue_options(tmp_path: Path) -> None:
+    assert load_labeled_keys(tmp_path / "nonexistent.jsonl") == set()
+
+    suite = [EvalCase(case_id=f"c{i}", prompt=f"P{i}", rubric=f"R{i}", persona="novice") for i in range(3)]
+    recs = [EvalRecord(case_id=f"c{i}", passed=True, output_text=f"out {i}") for i in range(3)]
+
+    limited = build_blinded_queue([("src", recs)], suite_cases=suite, limit=2, seed=1)
+    assert len(limited) == 2
+    assert all(item.prompt.startswith("P") and item.rubric.startswith("R") for item in limited)
+    assert all(item.persona == "novice" for item in limited)
+
+    # Invalid input reprompting, skip ('s'), show_invariants=False, and EOFError preserving flushed labels
+    queue = build_blinded_queue([("src", recs)], suite_cases=suite, seed=1)
+    out_file = tmp_path / "interactive.jsonl"
+    responses = iter(["bogus", "s", "p"])
+
+    def _input(_prompt: str) -> str:
+        try:
+            return next(responses)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    printed: list[str] = []
+    saved = run_blinded_labeling(
+        queue,
+        out_file,
+        show_invariants=False,
+        input_fn=_input,
+        output_fn=printed.append,
+    )
+    assert len(saved) == 1
+    assert saved[0].human_pass is True
+    assert any("Invalid input" in line for line in printed)
+    assert any("Skipped." in line for line in printed)
+    assert all("DETERMINISTIC CHECKS:" not in line for line in printed)
+    assert len(load_jsonl(out_file, CalibrationSample)) == 1
 
 
 def test_position_bias_probes_detect_primacy_flips_and_feed_calibrate() -> None:
@@ -99,7 +166,6 @@ def test_position_bias_probes_detect_primacy_flips_and_feed_calibrate() -> None:
     assert summary.flip_rate == 1.0
     assert [s.case_id for s in summary.samples] == sorted(c.case_id for c in cases)
 
-    # Feeding these flips into calibrate() fails position stability even with perfect kappa
     perfect_labels = [
         CalibrationSample(
             case_id=c.case_id,
@@ -118,6 +184,47 @@ def test_position_bias_probes_detect_primacy_flips_and_feed_calibrate() -> None:
     assert cal.calibrated is False
     assert cal.position_flip_rate == 1.0
     assert any("Position-bias flip rate" in r for r in cal.reasons)
+
+
+def test_position_bias_probes_edges_duplicates_recency_ties_and_suffixing() -> None:
+    # Duplicate (case_id, run_index) raises ValueError
+    dup = [EvalRecord(case_id="c1", run_index=0, passed=True), EvalRecord(case_id="c1", run_index=0, passed=False)]
+    with pytest.raises(ValueError, match="Duplicate"):
+        run_position_bias_probes(dup, [EvalRecord(case_id="c1", run_index=0, passed=True)], MockJudge())
+
+    # No overlapping keys raises ValueError
+    with pytest.raises(ValueError, match="No overlapping"):
+        run_position_bias_probes(
+            [EvalRecord(case_id="a", passed=True)],
+            [EvalRecord(case_id="b", passed=True)],
+            MockJudge(),
+        )
+
+    # Recency flips (always pick slot B), run_index > 0 suffixing, and limit
+    rec_a = [
+        EvalRecord(case_id="c1", run_index=0, passed=True, output_text="x"),
+        EvalRecord(case_id="c1", run_index=1, passed=True, output_text="x"),
+        EvalRecord(case_id="c2", run_index=0, passed=True, output_text="x"),
+    ]
+    rec_b = [
+        EvalRecord(case_id="c1", run_index=0, passed=True, output_text="y"),
+        EvalRecord(case_id="c1", run_index=1, passed=True, output_text="y"),
+        EvalRecord(case_id="c2", run_index=0, passed=True, output_text="y"),
+    ]
+    recency_summary = run_position_bias_probes(
+        rec_a, rec_b, MockJudge(always_pick_slot="B"), limit=2
+    )
+    assert recency_summary.probe_count == 2
+    assert recency_summary.recency_flips == 2
+    assert recency_summary.primacy_flips == 0
+    assert [s.case_id for s in recency_summary.samples] == ["c1", "c1#r1"]
+
+    # Ties counted in tie_pairs and not in flip_count
+    tie_summary = run_position_bias_probes(
+        rec_a[:1], rec_b[:1], MockJudge(always_pick_slot="tie")
+    )
+    assert tie_summary.tie_pairs == 1
+    assert tie_summary.flip_count == 0
 
 
 def test_gemini_judge_compare_decisions_and_interactions() -> None:
@@ -146,7 +253,7 @@ def test_gemini_judge_compare_decisions_and_interactions() -> None:
     assert v2.reason == "A is grounded"
 
 
-def test_score_calibration_samples_rescores_across_judges() -> None:
+def test_score_calibration_samples_rescores_empty_output_and_validates() -> None:
     cases = build_cloud_logging_triage_suite()[:4]
     records = run_suite(
         cases,
@@ -177,26 +284,73 @@ def test_score_calibration_samples_rescores_across_judges() -> None:
     assert [s.judge_pass for s in rescored] == [True, False, True, True]
     assert [s.human_pass for s in rescored] == [True, False, True, True]
 
+    # Legitimate empty string "" output_text is scored (not rejected as missing)
+    empty_out_sample = CalibrationSample(
+        case_id=cases[0].case_id,
+        human_pass=False,
+        judge_pass=True,
+        metadata={"output_text": ""},
+    )
+    scored_empty = score_calibration_samples(
+        [empty_out_sample], MockJudge(pass_substring="service"), suite_cases=cases
+    )
+    assert scored_empty[0].judge_pass is False
 
-def test_cli_milestone2_end_to_end_offline(tmp_path: Path) -> None:
-    suite_path = EXAMPLES / "cloud_logging_triage_100.jsonl"
+    # Missing output_text or None raises ValueError
+    with pytest.raises(ValueError, match="missing metadata.output_text"):
+        score_calibration_samples(
+            [CalibrationSample(case_id="c1", human_pass=True, judge_pass=True, metadata={"rubric": "r"})],
+            MockJudge(),
+        )
+    with pytest.raises(ValueError, match="missing metadata.output_text"):
+        score_calibration_samples(
+            [
+                CalibrationSample(
+                    case_id="c1",
+                    human_pass=True,
+                    judge_pass=True,
+                    metadata={"rubric": "r", "output_text": None},
+                )
+            ],
+            MockJudge(),
+        )
+    with pytest.raises(ValueError, match="missing metadata.rubric"):
+        score_calibration_samples(
+            [CalibrationSample(case_id="c1", human_pass=True, judge_pass=True, metadata={"output_text": "hi"})],
+            MockJudge(),
+        )
+
+    # Custom judge returning out-of-range probability fails Pydantic validation
+    class _BadProbJudge:
+        model = "bad-prob"
+
+        def score(self, *, prompt: str, output: str, rubric: str) -> JudgeVerdict:
+            return JudgeVerdict(passed=True, probability=1.5, model=self.model)
+
+    with pytest.raises(ValidationError):
+        score_calibration_samples([empty_out_sample], _BadProbJudge(), suite_cases=cases)
+
+
+def test_cli_milestone2_end_to_end_offline(
+    cli_runner: CliRunner, examples_dir: Path, tmp_path: Path
+) -> None:
+    suite_path = examples_dir / "cloud_logging_triage_100.jsonl"
     base_path = tmp_path / "base.jsonl"
     cand_path = tmp_path / "cand.jsonl"
 
-    r1 = runner.invoke(
+    r1 = cli_runner.invoke(
         app,
         ["run", str(suite_path), "--mock", "--limit", "4", "--workers", "2", "--quiet", "--out", str(base_path)],
     )
     assert r1.exit_code == 0, r1.stdout
-    r2 = runner.invoke(
+    r2 = cli_runner.invoke(
         app,
         ["run", str(suite_path), "--mock", "--limit", "4", "--workers", "2", "--quiet", "--out", str(cand_path)],
     )
     assert r2.exit_code == 0, r2.stdout
 
-    # 1. Blinded terminal labeling via CLI stdin
     labels_path = tmp_path / "human_labels.jsonl"
-    r_label = runner.invoke(
+    r_label = cli_runner.invoke(
         app,
         ["label", str(base_path), "--out", str(labels_path)],
         input="p\np\nf\np\n",
@@ -205,9 +359,8 @@ def test_cli_milestone2_end_to_end_offline(tmp_path: Path) -> None:
     labeled = load_jsonl(labels_path, CalibrationSample)
     assert len(labeled) == 4
 
-    # 2. Position-bias probe CLI
     flips_path = tmp_path / "flips.jsonl"
-    r_probe = runner.invoke(
+    r_probe = cli_runner.invoke(
         app,
         [
             "probe-bias",
@@ -226,10 +379,9 @@ def test_cli_milestone2_end_to_end_offline(tmp_path: Path) -> None:
     flips = load_jsonl(flips_path, PairwiseFlipSample)
     assert len(flips) == 4
 
-    # 3. Re-score & calibrate CLI with flips -> UNCALIBRATED (exit 1)
     cal_html = tmp_path / "cal.html"
     scored_path = tmp_path / "scored.jsonl"
-    r_score = runner.invoke(
+    r_score = cli_runner.invoke(
         app,
         [
             "score-judge",

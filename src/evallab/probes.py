@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-import threading
 from typing import Literal
 
+from evallab._utils import run_ordered_concurrent
 from evallab.judges import Judge, PairwiseJudge
 from evallab.schemas import CalibrationSample, EvalCase, EvalRecord, PairwiseFlipSample
 
@@ -31,6 +30,22 @@ def _invert_slot(winner: Literal["A", "B", "tie"]) -> Literal["A", "B", "tie"]:
     if winner == "B":
         return "A"
     return "tie"
+
+
+def _index_unique_records(
+    records: list[EvalRecord],
+    label: str,
+) -> dict[tuple[str, int], EvalRecord]:
+    indexed: dict[tuple[str, int], EvalRecord] = {}
+    for rec in records:
+        key = (rec.case_id, rec.run_index)
+        if key in indexed:
+            raise ValueError(
+                f"Duplicate (case_id, run_index)={key!r} found in {label}; "
+                "each trial key must be unique."
+            )
+        indexed[key] = rec
+    return indexed
 
 
 def _probe_one_pair(
@@ -72,21 +87,26 @@ def run_position_bias_probes(
     limit: int | None = None,
     on_progress: Callable[[int, int, PairwiseFlipSample], None] | None = None,
 ) -> ProbeSummary:
-    """Run paired A/B and B/A comparisons to measure presentation-order flip bias."""
+    """Run paired A/B and B/A comparisons to measure presentation-order flip bias.
+
+    Each input list must contain unique ``(case_id, run_index)`` pairs (duplicates raise
+    ``ValueError``). For records with ``run_index > 0``, emitted ``PairwiseFlipSample``
+    entries rewrite ``case_id`` to ``"{case_id}#r{run_index}"``.
+    """
     if max_workers < 1:
         raise ValueError("max_workers must be >= 1")
 
     case_map = {c.case_id: c for c in (suite_cases or [])}
-    map_a = {(r.case_id, r.run_index): r for r in records_a}
-    map_b = {(r.case_id, r.run_index): r for r in records_b}
-    common_keys = sorted(set(map_a) & set(map_b))
+    map_a = _index_unique_records(records_a, "records_a")
+    map_b = _index_unique_records(records_b, "records_b")
+    common_keys = sorted(map_a.keys() & map_b.keys())
     if not common_keys:
         raise ValueError("No overlapping (case_id, run_index) records between baseline and candidate.")
     if limit is not None:
         common_keys = common_keys[:limit]
 
-    jobs: list[tuple[int, str, str, str, str, str]] = []
-    for idx, key in enumerate(common_keys):
+    jobs: list[tuple[str, str, str, str, str]] = []
+    for key in common_keys:
         ra = map_a[key]
         rb = map_b[key]
         sc = case_map.get(ra.case_id)
@@ -101,38 +121,18 @@ def run_position_bias_probes(
             or (sc.rubric if sc else "Accuracy, grounding, and completeness of the response.")
         )
         label_id = ra.case_id if ra.run_index == 0 else f"{ra.case_id}#r{ra.run_index}"
-        jobs.append((idx, label_id, prompt, rubric, ra.output_text, rb.output_text))
+        jobs.append((label_id, prompt, rubric, ra.output_text, rb.output_text))
 
-    total = len(jobs)
-    ordered: list[PairwiseFlipSample | None] = [None] * total
+    samples = run_ordered_concurrent(
+        jobs,
+        lambda job: _probe_one_pair(job[0], job[1], job[2], job[3], job[4], judge),
+        max_workers=max_workers,
+        on_progress=on_progress,
+    )
 
-    if max_workers == 1 or total == 1:
-        for idx, cid, prompt, rubric, out_a, out_b in jobs:
-            sample = _probe_one_pair(cid, prompt, rubric, out_a, out_b, judge)
-            ordered[idx] = sample
-            if on_progress is not None:
-                on_progress(idx + 1, total, sample)
-    else:
-        completed = 0
-        lock = threading.Lock()
-        with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
-            futs = {
-                pool.submit(_probe_one_pair, cid, prompt, rubric, out_a, out_b, judge): idx
-                for idx, cid, prompt, rubric, out_a, out_b in jobs
-            }
-            for fut in as_completed(futs):
-                idx = futs[fut]
-                sample = fut.result()
-                ordered[idx] = sample
-                if on_progress is not None:
-                    with lock:
-                        completed += 1
-                        on_progress(completed, total, sample)
-
-    samples = [s for s in ordered if s is not None]
     primacy = sum(1 for s in samples if s.winner_ab == "A" and s.winner_ba == "B")
     recency = sum(1 for s in samples if s.winner_ab == "B" and s.winner_ba == "A")
-    flips = primacy + recency
+    flips = sum(1 for s in samples if s.is_flip)
     ties = sum(1 for s in samples if s.winner_ab == "tie" or s.winner_ba == "tie")
 
     return ProbeSummary(
@@ -166,18 +166,20 @@ def score_calibration_samples(
         sc = case_map.get(sample.case_id)
         prompt = str(sample.metadata.get("prompt") or (sc.prompt if sc else ""))
         rubric = str(sample.metadata.get("rubric") or (sc.rubric if sc else ""))
-        output = str(sample.metadata.get("output_text") or "")
-        if not output:
+        raw_output = sample.metadata.get("output_text")
+        if "output_text" not in sample.metadata or raw_output is None:
             raise ValueError(
                 f"Sample '{sample.case_id}' is missing metadata.output_text required for judge scoring."
             )
+        output = str(raw_output)
         if not rubric:
             raise ValueError(
                 f"Sample '{sample.case_id}' is missing metadata.rubric (or pass --suite)."
             )
         verdict = judge.score(prompt=prompt, output=output, rubric=rubric)
-        return sample.model_copy(
-            update={
+        return CalibrationSample.model_validate(
+            {
+                **sample.model_dump(),
                 "judge_pass": verdict.passed,
                 "judge_probability": verdict.probability,
                 "judge_model": verdict.model,
@@ -189,27 +191,9 @@ def score_calibration_samples(
             }
         )
 
-    total = len(samples)
-    if max_workers == 1 or total == 1:
-        out: list[CalibrationSample] = []
-        for idx, s in enumerate(samples, start=1):
-            scored = _score_one(s)
-            out.append(scored)
-            if on_progress is not None:
-                on_progress(idx, total, scored)
-        return out
-
-    ordered: list[CalibrationSample | None] = [None] * total
-    completed = 0
-    lock = threading.Lock()
-    with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
-        futs = {pool.submit(_score_one, s): idx for idx, s in enumerate(samples)}
-        for fut in as_completed(futs):
-            idx = futs[fut]
-            scored = fut.result()
-            ordered[idx] = scored
-            if on_progress is not None:
-                with lock:
-                    completed += 1
-                    on_progress(completed, total, scored)
-    return [s for s in ordered if s is not None]
+    return run_ordered_concurrent(
+        samples,
+        _score_one,
+        max_workers=max_workers,
+        on_progress=on_progress,
+    )
